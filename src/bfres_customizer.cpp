@@ -428,6 +428,59 @@ bool extract_teamcolor_shape(const std::vector<uint8_t> &bfres,
 // Player00/Player01/Rival00 FSKL.
 constexpr float kHeadBindY = 9.7208f;
 
+void apply_hair_param_transform(TeamColorVertex &v,
+                                const HairParamTransform &tf) {
+  if (tf.is_identity())
+    return;
+  float dx = v.x * tf.scale_x;
+  float dy = (v.y - kHeadBindY) * tf.scale_y;
+  float dz = v.z * tf.scale_z;
+
+  const float rx = (tf.rot_x + tf.tilt_deg) * 0.0174532925f;
+  const float ry = tf.rot_y * 0.0174532925f;
+  const float rz = tf.rot_z * 0.0174532925f;
+
+  auto rot_xyz = [&](float &x, float &y, float &z) {
+    if (rx != 0.0f) {
+      const float c = std::cos(rx), s = std::sin(rx);
+      const float ny = y * c - z * s;
+      const float nz = y * s + z * c;
+      y = ny;
+      z = nz;
+    }
+    if (ry != 0.0f) {
+      const float c = std::cos(ry), s = std::sin(ry);
+      const float nx = x * c + z * s;
+      const float nz = -x * s + z * c;
+      x = nx;
+      z = nz;
+    }
+    if (rz != 0.0f) {
+      const float c = std::cos(rz), s = std::sin(rz);
+      const float nx = x * c - y * s;
+      const float ny = x * s + y * c;
+      x = nx;
+      y = ny;
+    }
+  };
+
+  rot_xyz(dx, dy, dz);
+  v.x = dx + tf.offset_x;
+  v.y = kHeadBindY + dy + tf.offset_y;
+  v.z = dz + tf.offset_z;
+
+  float nx = v.nx / std::max(0.05f, std::fabs(tf.scale_x));
+  float ny = v.ny / std::max(0.05f, std::fabs(tf.scale_y));
+  float nz = v.nz / std::max(0.05f, std::fabs(tf.scale_z));
+  rot_xyz(nx, ny, nz);
+  const float nlen = std::sqrt(nx * nx + ny * ny + nz * nz);
+  if (nlen > 1e-6f) {
+    v.nx = nx / nlen;
+    v.ny = ny / nlen;
+    v.nz = nz / nlen;
+  }
+}
+
 void sculpt_hair_vertex(TeamColorVertex &v, HairSculptPreset preset,
                         const HairParamTransform &custom_tf) {
   float dx = v.x;
@@ -499,18 +552,11 @@ void sculpt_hair_vertex(TeamColorVertex &v, HairSculptPreset preset,
     dz *= 0.92f;
     break;
   case HairSculptPreset::CustomParametric: {
-    dx *= custom_tf.scale_x;
-    dy *= custom_tf.scale_y;
-    dz *= custom_tf.scale_z;
-    const float rad = custom_tf.tilt_deg * 0.0174532925f;
-    const float c = std::cos(rad);
-    const float s = std::sin(rad);
-    const float ny = dy * c - dz * s;
-    const float nz = dy * s + dz * c;
-    dy = ny + custom_tf.offset_y;
-    dz = nz + custom_tf.offset_z;
-    dx += custom_tf.offset_x;
-    break;
+    v.x = dx;
+    v.y = kHeadBindY + dy;
+    v.z = dz;
+    apply_hair_param_transform(v, custom_tf);
+    return;
   }
   case HairSculptPreset::None:
   default:
@@ -3215,6 +3261,18 @@ BfresBuildReport build_custom_player_szs(const std::string &player_pack_path,
   if (hair_verts.empty() || hair_lods[0].empty()) {
     rep.message = "Extracted empty hair geometry";
     return rep;
+  }
+
+  if (!plan.hair_transform_override.is_identity()) {
+    for (auto &hv : hair_verts)
+      apply_hair_param_transform(hv, plan.hair_transform_override);
+  }
+  if (!plan.show_hair) {
+    for (auto &hv : hair_verts) {
+      hv.x = 0.0f;
+      hv.y = kHeadBindY;
+      hv.z = 0.0f;
+    }
   }
 
   rep.cross_body_head_rebind = rebind_head;

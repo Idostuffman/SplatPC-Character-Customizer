@@ -10,6 +10,10 @@ add_library(character_customizer_core STATIC
     src/customizer_hooks.cpp
     src/ui_assets.cpp
     src/customizer_ui.cpp
+    src/studio_mesh.cpp
+    src/studio_renderer.cpp
+    src/studio_library.cpp
+    src/studio_ui.cpp
 )
 
 target_include_directories(character_customizer_core PUBLIC
@@ -18,6 +22,7 @@ target_include_directories(character_customizer_core PUBLIC
 )
 
 if(WIN32)
+    target_link_libraries(character_customizer_core PUBLIC comdlg32)
     if(MSVC)
         target_compile_options(character_customizer_core PUBLIC /utf-8 /EHsc /W4)
         target_compile_definitions(character_customizer_core PUBLIC _CRT_SECURE_NO_WARNINGS NOMINMAX WIN32_LEAN_AND_MEAN)

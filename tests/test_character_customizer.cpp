@@ -1,5 +1,8 @@
 #include "appearance_registry.h"
 #include "bfres_customizer.h"
+#include "studio_library.h"
+#include "studio_mesh.h"
+#include "studio_renderer.h"
 
 #include <cassert>
 #include <cmath>
@@ -1138,6 +1141,435 @@ void test_invisible_headgear_option() {
   fs::remove_all(tmp_mods, ec);
 }
 
+void write_synthetic_glb(const std::string &path) {
+  // Simple triangle in binary glTF 2.0 (.glb)
+  const float pos[9] = {-1.0f, 10.0f, 0.0f, 1.0f, 10.0f, 0.0f, 0.0f, 12.5f, 0.5f};
+  const uint16_t idx[4] = {0u, 1u, 2u, 0u}; // padded to 4-byte multiple
+  std::vector<uint8_t> bin(sizeof(pos) + sizeof(idx));
+  std::memcpy(bin.data(), pos, sizeof(pos));
+  std::memcpy(bin.data() + sizeof(pos), idx, sizeof(idx));
+
+  const std::string json_raw =
+      "{\"asset\":{\"version\":\"2.0\"},"
+      "\"buffers\":[{\"byteLength\":44}],"
+      "\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":36},"
+      "{\"buffer\":0,\"byteOffset\":36,\"byteLength\":6}],"
+      "\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"},"
+      "{\"bufferView\":1,\"componentType\":5123,\"count\":3,\"type\":\"SCALAR\"}],"
+      "\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0},\"indices\":1}]}]}";
+  std::string json = json_raw;
+  while (json.size() % 4u != 0u)
+    json.push_back(' ');
+
+  const uint32_t total_len =
+      12u + 8u + static_cast<uint32_t>(json.size()) + 8u +
+      static_cast<uint32_t>(bin.size());
+  std::ofstream out(path, std::ios::binary | std::ios::trunc);
+  auto wr32 = [&](uint32_t v) {
+    uint8_t b[4] = {static_cast<uint8_t>(v), static_cast<uint8_t>(v >> 8),
+                    static_cast<uint8_t>(v >> 16), static_cast<uint8_t>(v >> 24)};
+    out.write(reinterpret_cast<const char *>(b), 4);
+  };
+  out.write("glTF", 4);
+  wr32(2u);
+  wr32(total_len);
+  wr32(static_cast<uint32_t>(json.size()));
+  wr32(0x4E4F534Au);
+  out.write(json.data(), static_cast<std::streamsize>(json.size()));
+  wr32(static_cast<uint32_t>(bin.size()));
+  wr32(0x004E4942u);
+  out.write(reinterpret_cast<const char *>(bin.data()),
+            static_cast<std::streamsize>(bin.size()));
+}
+
+void write_synthetic_binary_stl(const std::string &path) {
+  std::ofstream out(path, std::ios::binary | std::ios::trunc);
+  uint8_t hdr[80]{};
+  out.write(reinterpret_cast<const char *>(hdr), 80);
+  uint32_t cnt = 1u;
+  out.write(reinterpret_cast<const char *>(&cnt), 4);
+  const float rec[12] = {0.0f, 0.0f, 1.0f,  -0.2f, 0.0f, 0.0f,
+                         0.2f, 0.0f, 0.0f,  0.0f,  0.4f, 0.0f};
+  out.write(reinterpret_cast<const char *>(rec), sizeof(rec));
+  uint16_t attr = 0u;
+  out.write(reinterpret_cast<const char *>(&attr), 2);
+}
+
+void test_studio_importers_and_compatibility() {
+  const fs::path tmp = fs::temp_directory_path() / "splat_studio_imp_test";
+  std::error_code ec;
+  fs::remove_all(tmp, ec);
+  fs::create_directories(tmp, ec);
+
+  // 1. OBJ import & export round-trip
+  const fs::path obj_p = tmp / "hair.obj";
+  {
+    std::ofstream f(obj_p);
+    f << "v -1.2 10.2 -1.0\n"
+      << "v 1.2 10.2 -1.0\n"
+      << "v 0.0 13.0 1.2\n"
+      << "v 0.0 10.0 1.2\n"
+      << "f 1 2 3\n"
+      << "f 1 3 4\n";
+  }
+  StudioSubmesh obj_mesh{};
+  std::string err;
+  EXPECT_TRUE(load_custom_mesh_any(obj_p.string(), StudioPartSlot::Hair,
+                                   obj_mesh, &err));
+  EXPECT_EQ(obj_mesh.verts.size(), 6u);
+  EXPECT_EQ(obj_mesh.indices.size(), 6u);
+  const auto rep_obj = check_model_compatibility(obj_mesh, StudioPartSlot::Hair);
+  EXPECT_TRUE(rep_obj.compatible);
+
+  const fs::path exp_p = tmp / "exported.obj";
+  EXPECT_TRUE(export_submesh_to_obj(obj_mesh, exp_p.string(), true, &err));
+  StudioSubmesh reimp{};
+  EXPECT_TRUE(load_mesh_obj(exp_p.string(), reimp, &err));
+  EXPECT_EQ(reimp.indices.size(), obj_mesh.indices.size());
+
+  // 2. Binary GLB import
+  const fs::path glb_p = tmp / "crown.glb";
+  write_synthetic_glb(glb_p.string());
+  StudioSubmesh glb_mesh{};
+  EXPECT_TRUE(load_custom_mesh_any(glb_p.string(), StudioPartSlot::Hair,
+                                   glb_mesh, &err));
+  EXPECT_EQ(glb_mesh.verts.size(), 3u);
+  EXPECT_EQ(glb_mesh.indices.size(), 3u);
+
+  // 3. Binary STL import + Auto-Fit check on tiny model
+  const fs::path stl_p = tmp / "tiny.stl";
+  write_synthetic_binary_stl(stl_p.string());
+  StudioSubmesh stl_mesh{};
+  EXPECT_TRUE(load_custom_mesh_any(stl_p.string(), StudioPartSlot::Hair,
+                                   stl_mesh, &err));
+  auto rep_stl = check_model_compatibility(stl_mesh, StudioPartSlot::Hair);
+  EXPECT_TRUE(rep_stl.compatible);
+  EXPECT_TRUE(rep_stl.needs_adjustment);
+  stl_mesh.transform = compute_auto_fit_transform(stl_mesh, StudioPartSlot::Hair);
+  StudioVec3 bmin{}, bmax{};
+  compute_submesh_bounds(stl_mesh, bmin, bmax);
+  EXPECT_TRUE(bmax.y - bmin.y > 2.0f);
+  EXPECT_TRUE(0.5f * (bmin.y + bmax.y) > 9.0f);
+
+  // 4. Real Player.pack & gear .szs loading if present
+  const fs::path pack_p = "Game/content/Pack/Player.pack";
+  if (fs::exists(pack_p, ec)) {
+    std::vector<StudioSubmesh> cm;
+    HairstyleDef hs{};
+    hs.id = "s1_girl_classic";
+    hs.display_name = "Classic Tentacles";
+    hs.source = HairSourceKind::GirlNative;
+    EXPECT_TRUE(load_player_pack_character_meshes(
+        pack_p.string(), BodyModelId::Girl, hs, HairParamTransform{}, true, cm,
+        &err));
+    EXPECT_TRUE(cm.size() >= 2u);
+  }
+  const fs::path hed_p = "Game/content/Model/Hed_CAP000.szs";
+  if (fs::exists(hed_p, ec)) {
+    std::vector<StudioSubmesh> gm;
+    EXPECT_TRUE(load_mesh_bfres_szs(hed_p.string(), StudioPartSlot::Headgear,
+                                    gm, &err));
+    EXPECT_TRUE(!gm.empty());
+  }
+
+  fs::remove_all(tmp, ec);
+}
+
+void test_studio_renderer() {
+  StudioScene scene{};
+  StudioSubmesh tri{};
+  tri.name = "TestHair";
+  tri.slot = StudioPartSlot::Hair;
+  tri.tint_mode = StudioTintMode::InkColor;
+  tri.verts = {
+      {-2.5f, 5.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f},
+      {2.5f, 5.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 0.0f},
+      {0.0f, 10.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.5f, 1.0f},
+  };
+  tri.indices = {0u, 1u, 2u};
+  scene.parts.push_back(tri);
+
+  StudioRenderer r;
+  StudioCamera cam{};
+  cam.set_front();
+  StudioRenderOptions opts{};
+  opts.width = 160u;
+  opts.height = 160u;
+  opts.shading = StudioShadingMode::Toon;
+  const uint8_t *px_toon = r.render(scene, cam, opts);
+  EXPECT_TRUE(px_toon != nullptr);
+  std::vector<uint8_t> snap_toon(px_toon, px_toon + 160u * 160u * 4u);
+
+  opts.shading = StudioShadingMode::Wireframe;
+  const uint8_t *px_wire = r.render(scene, cam, opts);
+  std::vector<uint8_t> snap_wire(px_wire, px_wire + 160u * 160u * 4u);
+  EXPECT_TRUE(snap_toon != snap_wire);
+
+  scene.parts[0].visible = false;
+  opts.shading = StudioShadingMode::Toon;
+  const uint8_t *px_hid = r.render(scene, cam, opts);
+  std::vector<uint8_t> snap_hid(px_hid, px_hid + 160u * 160u * 4u);
+  EXPECT_TRUE(snap_toon != snap_hid);
+}
+
+void test_studio_presets_and_library() {
+  const fs::path tmp = fs::temp_directory_path() / "splat_studio_lib_test";
+  std::error_code ec;
+  fs::remove_all(tmp, ec);
+  fs::create_directories(tmp, ec);
+
+  auto &reg = AppearanceRegistry::instance();
+  reg.initialize(tmp.string());
+
+  // Preset save/load/delete round-trip
+  CharacterPreset p{};
+  p.name = "Neon Octo Studio";
+  p.id = sanitize_slug(p.name);
+  p.config.body_model = BodyModelId::Octoling;
+  p.config.hairstyle_id = "s3_octo_curl";
+  p.config.hide_headgear = true;
+  p.config.show_hair = false;
+  p.config.hair_transform_override.offset_y = 0.5f;
+  p.config.hair_transform_override.rot_y = 25.0f;
+  p.config.favorite_ink_colors = {"ink_pink", "ink_mint"};
+  std::string err;
+  EXPECT_TRUE(save_preset(reg.presets_dir(), p, &err));
+  const auto presets = list_presets(reg.presets_dir());
+  EXPECT_EQ(presets.size(), 1u);
+  EXPECT_EQ(presets[0].name, "Neon Octo Studio");
+  EXPECT_TRUE(presets[0].config.hide_headgear);
+  EXPECT_TRUE(!presets[0].config.show_hair);
+  EXPECT_TRUE(std::fabs(presets[0].config.hair_transform_override.rot_y -
+                        25.0f) < 0.01f);
+  EXPECT_TRUE(delete_preset(reg.presets_dir(), p.id));
+
+  // GLB hair -> Library import -> auto OBJ pack -> AppearanceRegistry
+  const fs::path glb_p = tmp / "imported_hair.glb";
+  write_synthetic_glb(glb_p.string());
+  LibraryAsset asset{};
+  EXPECT_TRUE(import_asset_to_library(
+      reg.library_dir(), reg.packs_dir(), glb_p.string(), "Studio GLB Hair",
+      StudioPartSlot::Hair, "Splatoon 3", StudioTransform{}, asset, &err));
+  reg.reload_packs();
+  CustomizerConfig cfg = reg.config();
+  cfg.hairstyle_id = asset.pack_id;
+  const ResolvedAppearance res = reg.resolve(cfg, 0u, 2u, 0u);
+  EXPECT_TRUE(!res.used_fallback);
+  EXPECT_EQ(res.local.hairstyle.id, asset.pack_id);
+  EXPECT_TRUE(res.wire.model_type <= 1u);
+
+  EXPECT_TRUE(
+      delete_library_asset(reg.library_dir(), reg.packs_dir(), asset.id));
+  fs::remove_all(tmp, ec);
+}
+
+void test_hair_transform_override_build() {
+  const fs::path tmp = fs::temp_directory_path() / "splat_studio_tf_test";
+  std::error_code ec;
+  fs::remove_all(tmp, ec);
+  fs::create_directories(tmp, ec);
+
+  auto &reg = AppearanceRegistry::instance();
+  reg.initialize(tmp.string());
+  CustomizerConfig cfg = reg.config();
+  cfg.body_model = BodyModelId::Girl;
+  cfg.hairstyle_id = "s1_girl_classic";
+  const auto res_base = reg.resolve(cfg, 0u, 2u, 0u);
+  EXPECT_TRUE(!res_base.local.use_custom_model);
+
+  cfg.hair_transform_override.offset_y = 0.4f;
+  cfg.hair_transform_override.rot_y = 15.0f;
+  const auto res_tf = reg.resolve(cfg, 0u, 2u, 0u);
+  EXPECT_TRUE(res_tf.local.use_custom_model);
+
+  reg.set_config(cfg);
+  EXPECT_TRUE(reg.save_config());
+  cfg.hair_transform_override = HairParamTransform{};
+  reg.set_config(cfg);
+  EXPECT_TRUE(reg.load_config());
+  EXPECT_TRUE(
+      std::fabs(reg.config().hair_transform_override.rot_y - 15.0f) < 0.01f);
+
+  const fs::path pack_p = "Game/content/Pack/Player.pack";
+  if (fs::exists(pack_p, ec)) {
+    const auto rep = build_custom_player_szs(
+        pack_p.string(), (tmp / "overlay").string(), res_tf.local, "Player00");
+    EXPECT_TRUE(rep.ok);
+    EXPECT_TRUE(rep.combined_vtx_count > 100u);
+  }
+
+  fs::remove_all(tmp, ec);
+}
+
+void test_studio_3d_picking_and_gizmos() {
+  StudioScene scene{};
+  StudioSubmesh p0{};
+  p0.uid = next_studio_part_uid();
+  p0.name = "LeftPart";
+  p0.slot = StudioPartSlot::Body;
+  p0.verts = {
+      {-4.0f, 5.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f},
+      {-1.0f, 5.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 0.0f},
+      {-2.5f, 9.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.5f, 1.0f},
+  };
+  p0.indices = {0u, 1u, 2u};
+  center_submesh_pivot(p0);
+
+  StudioSubmesh p1{};
+  p1.uid = next_studio_part_uid();
+  p1.name = "RightPart";
+  p1.slot = StudioPartSlot::Hair;
+  p1.verts = {
+      {1.0f, 5.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f},
+      {4.0f, 5.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 0.0f},
+      {2.5f, 9.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.5f, 1.0f},
+  };
+  p1.indices = {0u, 1u, 2u};
+  center_submesh_pivot(p1);
+
+  scene.parts.push_back(p0);
+  scene.parts.push_back(p1);
+
+  StudioRenderer r;
+  StudioCamera cam{};
+  cam.set_front();
+  StudioRenderOptions opts{};
+  opts.width = 240u;
+  opts.height = 240u;
+  opts.selected_part_index = 1;
+  opts.show_gizmo = true;
+
+  for (auto mode : {StudioGizmoMode::Translate, StudioGizmoMode::Rotate,
+                    StudioGizmoMode::Scale}) {
+    opts.gizmo_mode = mode;
+    r.render(scene, cam, opts);
+    EXPECT_TRUE(r.gizmo_info().visible);
+    if (mode != StudioGizmoMode::Rotate) {
+      EXPECT_EQ(r.hit_test_gizmo(r.gizmo_info().axis_end_sx[0],
+                                 r.gizmo_info().axis_end_sy[0], 14.0f),
+                StudioGizmoAxis::X);
+      EXPECT_EQ(r.hit_test_gizmo(r.gizmo_info().axis_end_sx[1],
+                                 r.gizmo_info().axis_end_sy[1], 14.0f),
+                StudioGizmoAxis::Y);
+    } else {
+      EXPECT_TRUE(!r.gizmo_info().ring_pts[0].empty());
+      const auto &pt = r.gizmo_info().ring_pts[0][3];
+      EXPECT_TRUE(r.hit_test_gizmo(pt.x, pt.y, 14.0f) !=
+                  StudioGizmoAxis::None);
+    }
+  }
+
+  // Pick left part (x < 120), right part (x > 120), and background (top-left)
+  EXPECT_EQ(r.pick_part_at(5, 5), -1);
+  int found_left = -1, found_right = -1;
+  for (int y = 40; y < 200; ++y) {
+    for (int x = 20; x < 115; ++x) {
+      if (r.pick_part_at(x, y) == 0) {
+        found_left = 0;
+        break;
+      }
+    }
+    for (int x = 125; x < 220; ++x) {
+      if (r.pick_part_at(x, y) == 1) {
+        found_right = 1;
+        break;
+      }
+    }
+  }
+  EXPECT_EQ(found_left, 0);
+  EXPECT_EQ(found_right, 1);
+}
+
+void test_studio_part_ops_and_undo_redo() {
+  StudioSubmesh a{};
+  a.uid = next_studio_part_uid();
+  a.name = "PartA";
+  a.slot = StudioPartSlot::Hair;
+  a.verts = {{0.0f, 10.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f},
+             {1.0f, 10.0f, 0.0f, 0.0f, 1.0f, 0.0f, 1.0f, 0.0f},
+             {0.5f, 11.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.5f, 1.0f}};
+  a.indices = {0u, 1u, 2u};
+  center_submesh_pivot(a);
+
+  StudioSubmesh b = duplicate_submesh(a);
+  EXPECT_TRUE(b.uid != a.uid);
+  EXPECT_TRUE(b.is_custom_added);
+  b.transform.pos_x = 2.0f;
+
+  StudioSubmesh merged{};
+  EXPECT_TRUE(combine_submeshes({a, b}, {0u, 1u}, "Combined",
+                                StudioPartSlot::Hair, merged));
+  EXPECT_EQ(merged.verts.size(), 6u);
+  EXPECT_EQ(merged.indices.size(), 6u);
+  EXPECT_TRUE(merged.is_custom_added);
+
+  StudioSubmesh rep_dst = a;
+  rep_dst.transform.pos_y = 1.5f;
+  replace_submesh_geometry(rep_dst, merged, true);
+  EXPECT_EQ(rep_dst.verts.size(), 6u);
+  EXPECT_TRUE(std::fabs(rep_dst.transform.pos_y - 1.5f) < 0.01f);
+
+  // Undo / Redo history
+  StudioHistory hist;
+  StudioSnapshot s0{};
+  s0.parts = {a};
+  s0.selected_part_index = 0;
+  s0.label = "Initial";
+  hist.push(s0);
+
+  StudioSnapshot cur{};
+  cur.parts = {a, b};
+  cur.selected_part_index = 1;
+  cur.label = "After Dup";
+
+  StudioSnapshot out{};
+  EXPECT_TRUE(hist.can_undo());
+  EXPECT_TRUE(hist.undo(cur, out));
+  EXPECT_EQ(out.parts.size(), 1u);
+  EXPECT_TRUE(hist.can_redo());
+  EXPECT_TRUE(hist.redo(out, cur));
+  EXPECT_EQ(cur.parts.size(), 2u);
+}
+
+void test_complete_preset_with_parts() {
+  const fs::path tmp = fs::temp_directory_path() / "splat_studio_preset_parts";
+  std::error_code ec;
+  fs::remove_all(tmp, ec);
+  fs::create_directories(tmp, ec);
+
+  CharacterPreset p{};
+  p.name = "Full Studio Outfit";
+  p.id = sanitize_slug(p.name);
+  p.config.body_model = BodyModelId::Octoling;
+  p.config.hairstyle_id = "s3_octo_curl";
+  StudioPartState ps1{};
+  ps1.name = "Custom Crown";
+  ps1.slot = StudioPartSlot::Headgear;
+  ps1.visible = true;
+  ps1.transform.pos_y = 0.75f;
+  ps1.transform.rot_y = 45.0f;
+  ps1.transform.scale_x = 1.25f;
+  ps1.color_r = 0.9f;
+  ps1.color_g = 0.2f;
+  ps1.color_b = 0.4f;
+  ps1.is_custom_added = true;
+  ps1.source_path = "C:/models/crown.obj";
+  p.part_states.push_back(ps1);
+
+  std::string err;
+  EXPECT_TRUE(save_preset(tmp.string(), p, &err));
+  const auto list = list_presets(tmp.string());
+  EXPECT_EQ(list.size(), 1u);
+  EXPECT_EQ(list[0].part_states.size(), 1u);
+  EXPECT_EQ(list[0].part_states[0].name, "Custom Crown");
+  EXPECT_TRUE(std::fabs(list[0].part_states[0].transform.rot_y - 45.0f) <
+              0.01f);
+  EXPECT_TRUE(list[0].part_states[0].is_custom_added);
+  EXPECT_EQ(list[0].part_states[0].source_path, "C:/models/crown.obj");
+
+  fs::remove_all(tmp, ec);
+}
+
 } // namespace
 
 int main() {
@@ -1147,6 +1579,13 @@ int main() {
   test_ink_color_favorites();
   test_run_style_and_hybrid_anims();
   test_invisible_headgear_option();
+  test_studio_importers_and_compatibility();
+  test_studio_renderer();
+  test_studio_presets_and_library();
+  test_hair_transform_override_build();
+  test_studio_3d_picking_and_gizmos();
+  test_studio_part_ops_and_undo_redo();
+  test_complete_preset_with_parts();
   if (g_failures > 0) {
     std::fprintf(stderr, "FAILED %d assertions\n", g_failures);
     return 1;

@@ -31,12 +31,14 @@ uint32_t fnv1a_step(uint32_t h, const void *data, size_t len) {
 
 uint32_t compute_plan_hash(const LocalRenderPlan &plan) {
   uint32_t h = 2166136261u;
-  static constexpr char kPlanVersion[] = "v9";
+  static constexpr char kPlanVersion[] = "v10";
   h = fnv1a_step(h, kPlanVersion, sizeof(kPlanVersion) - 1u);
   const uint32_t body = static_cast<uint32_t>(plan.body_model);
   const uint8_t hide = plan.preserve_helmet_hide_hair ? 1u : 0u;
+  const uint8_t show_h = plan.show_hair ? 1u : 0u;
   h = fnv1a_step(h, &body, sizeof(body));
   h = fnv1a_step(h, &hide, sizeof(hide));
+  h = fnv1a_step(h, &show_h, sizeof(show_h));
   h = fnv1a_step(h, plan.hairstyle.id.data(), plan.hairstyle.id.size());
   const uint8_t src = static_cast<uint8_t>(plan.hairstyle.source);
   const uint8_t sc = static_cast<uint8_t>(plan.hairstyle.sculpt);
@@ -44,6 +46,8 @@ uint32_t compute_plan_hash(const LocalRenderPlan &plan) {
   h = fnv1a_step(h, &sc, sizeof(sc));
   h = fnv1a_step(h, &plan.hairstyle.custom_transform,
                  sizeof(plan.hairstyle.custom_transform));
+  h = fnv1a_step(h, &plan.hair_transform_override,
+                 sizeof(plan.hair_transform_override));
   h = fnv1a_step(h, plan.hairstyle.obj_path.data(),
                  plan.hairstyle.obj_path.size());
   h = fnv1a_step(h, plan.skin_tone.id.data(), plan.skin_tone.id.size());
@@ -619,6 +623,16 @@ std::string AppearanceRegistry::packs_dir() const {
       .string();
 }
 
+std::string AppearanceRegistry::presets_dir() const {
+  return (std::filesystem::path(mods_dir()) / "character_customizer_presets")
+      .string();
+}
+
+std::string AppearanceRegistry::library_dir() const {
+  return (std::filesystem::path(mods_dir()) / "character_customizer_library")
+      .string();
+}
+
 std::string AppearanceRegistry::ini_path() const {
   return (std::filesystem::path(mods_dir()) / "character_customizer.ini")
       .string();
@@ -777,6 +791,12 @@ void AppearanceRegistry::reset_to_vanilla(uint32_t vanilla_model,
   cfg_.eye_color_id = "eye_vanilla_" + std::to_string(safe.eye_color);
   cfg_.favorite_ink_colors.clear();
   cfg_.hide_headgear = false;
+  cfg_.show_hair = true;
+  cfg_.hair_transform_override = HairParamTransform{};
+  cfg_.active_preset_name.clear();
+  cfg_.preview_headgear_szs.clear();
+  cfg_.preview_clothes_szs.clear();
+  cfg_.preview_shoes_szs.clear();
 }
 
 bool AppearanceRegistry::save_config() const {
@@ -801,11 +821,29 @@ bool AppearanceRegistry::save_config() const {
     out << "preserve_helmet_hide_hair="
         << (cfg.preserve_helmet_hide_hair ? 1 : 0) << "\n";
     out << "hide_headgear=" << (cfg.hide_headgear ? 1 : 0) << "\n";
+    out << "show_hair=" << (cfg.show_hair ? 1 : 0) << "\n";
     out << "body_model=" << static_cast<uint32_t>(cfg.body_model) << "\n";
     out << "run_style=" << static_cast<uint32_t>(cfg.run_style) << "\n";
     out << "hairstyle_id=" << sanitize_ini_str(cfg.hairstyle_id) << "\n";
     out << "skin_tone_id=" << sanitize_ini_str(cfg.skin_tone_id) << "\n";
     out << "eye_color_id=" << sanitize_ini_str(cfg.eye_color_id) << "\n";
+    out << "active_preset_name=" << sanitize_ini_str(cfg.active_preset_name)
+        << "\n";
+    out << "hair_tx=" << cfg.hair_transform_override.offset_x << "\n";
+    out << "hair_ty=" << cfg.hair_transform_override.offset_y << "\n";
+    out << "hair_tz=" << cfg.hair_transform_override.offset_z << "\n";
+    out << "hair_rx=" << cfg.hair_transform_override.rot_x << "\n";
+    out << "hair_ry=" << cfg.hair_transform_override.rot_y << "\n";
+    out << "hair_rz=" << cfg.hair_transform_override.rot_z << "\n";
+    out << "hair_sx=" << cfg.hair_transform_override.scale_x << "\n";
+    out << "hair_sy=" << cfg.hair_transform_override.scale_y << "\n";
+    out << "hair_sz=" << cfg.hair_transform_override.scale_z << "\n";
+    out << "preview_headgear_szs="
+        << sanitize_ini_str(cfg.preview_headgear_szs) << "\n";
+    out << "preview_clothes_szs="
+        << sanitize_ini_str(cfg.preview_clothes_szs) << "\n";
+    out << "preview_shoes_szs=" << sanitize_ini_str(cfg.preview_shoes_szs)
+        << "\n";
     out << "favorite_ink_colors=";
     for (size_t i = 0; i < cfg.favorite_ink_colors.size(); ++i) {
       if (i > 0u)
@@ -853,6 +891,34 @@ bool AppearanceRegistry::load_config() {
       loaded.preserve_helmet_hide_hair = (v == "1" || v == "true");
     else if (k == "hide_headgear")
       loaded.hide_headgear = (v == "1" || v == "true");
+    else if (k == "show_hair")
+      loaded.show_hair = (v == "1" || v == "true");
+    else if (k == "active_preset_name")
+      loaded.active_preset_name = v;
+    else if (k == "hair_tx")
+      loaded.hair_transform_override.offset_x = std::strtof(v.c_str(), nullptr);
+    else if (k == "hair_ty")
+      loaded.hair_transform_override.offset_y = std::strtof(v.c_str(), nullptr);
+    else if (k == "hair_tz")
+      loaded.hair_transform_override.offset_z = std::strtof(v.c_str(), nullptr);
+    else if (k == "hair_rx")
+      loaded.hair_transform_override.rot_x = std::strtof(v.c_str(), nullptr);
+    else if (k == "hair_ry")
+      loaded.hair_transform_override.rot_y = std::strtof(v.c_str(), nullptr);
+    else if (k == "hair_rz")
+      loaded.hair_transform_override.rot_z = std::strtof(v.c_str(), nullptr);
+    else if (k == "hair_sx")
+      loaded.hair_transform_override.scale_x = std::strtof(v.c_str(), nullptr);
+    else if (k == "hair_sy")
+      loaded.hair_transform_override.scale_y = std::strtof(v.c_str(), nullptr);
+    else if (k == "hair_sz")
+      loaded.hair_transform_override.scale_z = std::strtof(v.c_str(), nullptr);
+    else if (k == "preview_headgear_szs")
+      loaded.preview_headgear_szs = v;
+    else if (k == "preview_clothes_szs")
+      loaded.preview_clothes_szs = v;
+    else if (k == "preview_shoes_szs")
+      loaded.preview_shoes_szs = v;
     else if (k == "body_model") {
       const int b = std::atoi(v.c_str());
       if (b == 1)
@@ -1007,10 +1073,13 @@ ResolvedAppearance AppearanceRegistry::resolve(
   if (eye)
     res.local.eye_color = *eye;
   res.local.preserve_helmet_hide_hair = cfg.preserve_helmet_hide_hair;
+  res.local.show_hair = cfg.show_hair;
+  res.local.hair_transform_override = cfg.hair_transform_override;
   res.local.custom_anim_name = resolve_plan_anim_name(res.local);
 
   // Exact vanilla choice matching the requested/live slot model with no
-  // extended colors and no Octoling needs zero custom BFRES synthesis.
+  // extended colors, no transform overrides, and no Octoling needs zero custom
+  // BFRES synthesis.
   const bool is_exact_live_vanilla_girl =
       (safe_live.model_type == 0u && res.local.body_model == BodyModelId::Girl &&
        res.local.hairstyle.id == "s1_girl_classic");
@@ -1019,9 +1088,11 @@ ResolvedAppearance AppearanceRegistry::resolve(
        res.local.hairstyle.id == "s1_boy_topknot");
   const bool has_extended_color =
       (res.local.skin_tone.is_extended || res.local.eye_color.is_extended);
+  const bool has_hair_override =
+      !cfg.show_hair || !cfg.hair_transform_override.is_identity();
   res.local.use_custom_model =
       !(is_exact_live_vanilla_girl || is_exact_live_vanilla_boy) ||
-      has_extended_color;
+      has_extended_color || has_hair_override;
 
   if (res.local.use_custom_model) {
     res.local.content_hash = compute_plan_hash(res.local);

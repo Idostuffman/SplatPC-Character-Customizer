@@ -64,6 +64,15 @@ struct HairParamTransform {
   float offset_y = 0.0f;
   float offset_z = 0.0f;
   float tilt_deg = 0.0f;
+  float rot_x = 0.0f;
+  float rot_y = 0.0f;
+  float rot_z = 0.0f;
+
+  bool is_identity() const {
+    return scale_x == 1.0f && scale_y == 1.0f && scale_z == 1.0f &&
+           offset_x == 0.0f && offset_y == 0.0f && offset_z == 0.0f &&
+           tilt_deg == 0.0f && rot_x == 0.0f && rot_y == 0.0f && rot_z == 0.0f;
+  }
 };
 
 struct HairstyleDef {
@@ -122,6 +131,7 @@ struct CustomizerConfig {
       false; // Always render vanilla locally and online
   bool preserve_helmet_hide_hair = true;
   bool hide_headgear = false;
+  bool show_hair = true;
 
   BodyModelId body_model = BodyModelId::Girl;
   RunStyleId run_style = RunStyleId::MatchBody;
@@ -129,6 +139,11 @@ struct CustomizerConfig {
   std::string skin_tone_id = "skin_vanilla_2";
   std::string eye_color_id = "eye_vanilla_0";
   std::vector<std::string> favorite_ink_colors;
+  HairParamTransform hair_transform_override{};
+  std::string active_preset_name;
+  std::string preview_headgear_szs;
+  std::string preview_clothes_szs;
+  std::string preview_shoes_szs;
 };
 
 // Strictly vanilla representation allowed on Cmn::PlayerInfo / ENL wire
@@ -149,6 +164,8 @@ struct LocalRenderPlan {
   SkinToneDef skin_tone{};
   EyeColorDef eye_color{};
   bool preserve_helmet_hide_hair = true;
+  bool show_hair = true;
+  HairParamTransform hair_transform_override{};
   uint32_t content_hash = 0u;
   std::string custom_archive_name; // e.g., "CustPl_1a2b3c4d"
   std::string custom_anim_name;    // "Player00_anim", "Player01_anim", or "CustAn_..."

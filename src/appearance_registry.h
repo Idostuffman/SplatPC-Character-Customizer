@@ -61,6 +61,8 @@ public:
   std::string mods_dir() const;
   std::string game_dir() const;
   std::string packs_dir() const;
+  std::string presets_dir() const;
+  std::string library_dir() const;
   std::string ini_path() const;
   std::string player_pack_path() const;
   std::string overlay_model_dir() const;
