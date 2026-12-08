@@ -1115,6 +1115,116 @@ size_t build_bfres_resdic(std::vector<uint8_t> &bfres,
   return grp_off;
 }
 
+bool copy_ftex_record(std::vector<uint8_t> &dst_bfres,
+                      const std::vector<uint8_t> &src_bfres,
+                      size_t src_ftex_off, const std::string &dst_name,
+                      std::vector<BfresDictEntry> &ftex_entries,
+                      size_t *out_name_off = nullptr,
+                      size_t *out_ftex_off = nullptr) {
+  if (src_ftex_off == 0u || src_ftex_off + 0xC0u > src_bfres.size())
+    return false;
+
+  const uint32_t img_sz = rd_be32(src_bfres.data() + src_ftex_off + 0x24u);
+  const uint32_t mip_sz = rd_be32(src_bfres.data() + src_ftex_off + 0x2Cu);
+  uint32_t raw_align = rd_be32(src_bfres.data() + src_ftex_off + 0x3Cu);
+  if (raw_align < 0x1000u || raw_align > 0x10000u ||
+      (raw_align & (raw_align - 1u)) != 0u) {
+    raw_align = 0x1000u;
+  }
+  const int32_t src_img_rel =
+      rd_bes32(src_bfres.data() + src_ftex_off + 0xB0u);
+  const int64_t src_img_off =
+      static_cast<int64_t>(src_ftex_off + 0xB0u) + src_img_rel;
+  if (src_img_rel == 0 || src_img_off < 0 ||
+      static_cast<size_t>(src_img_off) + img_sz > src_bfres.size())
+    return false;
+
+  size_t src_mip_off = 0u;
+  if (mip_sz > 0u) {
+    const int32_t src_mip_rel =
+        rd_bes32(src_bfres.data() + src_ftex_off + 0xB4u);
+    const int64_t abs_mip =
+        static_cast<int64_t>(src_ftex_off + 0xB4u) + src_mip_rel;
+    if (src_mip_rel == 0 || abs_mip < 0 ||
+        static_cast<size_t>(abs_mip) + mip_sz > src_bfres.size())
+      return false;
+    src_mip_off = static_cast<size_t>(abs_mip);
+  }
+
+  const std::string path_str =
+      rd_bfres_str(src_bfres, src_ftex_off + 0xACu);
+  const size_t new_name_off = append_bfres_string(dst_bfres, dst_name);
+  const size_t new_path_off =
+      path_str.empty() ? 0u : append_bfres_string(dst_bfres, path_str);
+
+  const size_t new_ftex_off = align_up(dst_bfres.size(), 4u);
+  dst_bfres.resize(new_ftex_off + 0xC0u, 0u);
+  std::memcpy(dst_bfres.data() + new_ftex_off,
+              src_bfres.data() + src_ftex_off, 0xC0u);
+
+  const size_t new_img_off = align_up(dst_bfres.size(), raw_align);
+  dst_bfres.resize(new_img_off + img_sz, 0u);
+  std::memcpy(dst_bfres.data() + new_img_off,
+              src_bfres.data() + static_cast<size_t>(src_img_off), img_sz);
+
+  size_t new_mip_off = 0u;
+  if (mip_sz > 0u) {
+    new_mip_off = align_up(dst_bfres.size(), raw_align);
+    dst_bfres.resize(new_mip_off + mip_sz, 0u);
+    std::memcpy(dst_bfres.data() + new_mip_off,
+                src_bfres.data() + src_mip_off, mip_sz);
+  }
+
+  wr_bes32(dst_bfres.data() + new_ftex_off + 0xA8u,
+           static_cast<int32_t>(static_cast<int64_t>(new_name_off) -
+                                static_cast<int64_t>(new_ftex_off + 0xA8u)));
+  wr_bes32(dst_bfres.data() + new_ftex_off + 0xACu,
+           new_path_off == 0u
+               ? 0
+               : static_cast<int32_t>(
+                     static_cast<int64_t>(new_path_off) -
+                     static_cast<int64_t>(new_ftex_off + 0xACu)));
+  wr_bes32(dst_bfres.data() + new_ftex_off + 0xB0u,
+           static_cast<int32_t>(static_cast<int64_t>(new_img_off) -
+                                static_cast<int64_t>(new_ftex_off + 0xB0u)));
+  wr_bes32(dst_bfres.data() + new_ftex_off + 0xB4u,
+           mip_sz == 0u
+               ? 0
+               : static_cast<int32_t>(
+                     static_cast<int64_t>(new_mip_off) -
+                     static_cast<int64_t>(new_ftex_off + 0xB4u)));
+  wr_be32(dst_bfres.data() + new_ftex_off + 0xB8u, 0u);
+  wr_be32(dst_bfres.data() + new_ftex_off + 0xBCu, 0u);
+
+  ftex_entries.push_back({dst_name, new_ftex_off});
+  if (out_name_off)
+    *out_name_off = new_name_off;
+  if (out_ftex_off)
+    *out_ftex_off = new_ftex_off;
+  return true;
+}
+
+bool clone_single_ftex(std::vector<uint8_t> &dst_bfres,
+                       const std::vector<uint8_t> &src_bfres,
+                       const std::string &src_name, const std::string &dst_name,
+                       std::vector<BfresDictEntry> &ftex_entries) {
+  const int32_t src_ftex_rel = rd_bes32(src_bfres.data() + 0x24u);
+  if (src_ftex_rel == 0)
+    return false;
+  const size_t src_ftex_grp = 0x24u + static_cast<size_t>(src_ftex_rel);
+  size_t src_ftex_off = 0u;
+  if (!lookup_bfres_resdic(src_bfres, src_ftex_grp, src_name, &src_ftex_off)) {
+    for (const auto &e : parse_bfres_dict(src_bfres, src_ftex_grp)) {
+      if (e.name == src_name) {
+        src_ftex_off = e.data_off;
+        break;
+      }
+    }
+  }
+  return copy_ftex_record(dst_bfres, src_bfres, src_ftex_off, dst_name,
+                          ftex_entries);
+}
+
 bool clone_source_teamcolor_material(std::vector<uint8_t> &base_bfres,
                                      const std::vector<uint8_t> &src_bfres,
                                      uint16_t &out_hair_mat_idx) {
@@ -1142,80 +1252,11 @@ bool clone_source_teamcolor_material(std::vector<uint8_t> &base_bfres,
 
     const std::string suf = se.name.substr(kPrefixLen);
     const std::string new_tex_name = std::string("HairSrc_") + suf;
-
-    const uint32_t img_sz = rd_be32(src_bfres.data() + se.data_off + 0x24u);
-    const uint32_t mip_sz = rd_be32(src_bfres.data() + se.data_off + 0x2Cu);
-    uint32_t raw_align = rd_be32(src_bfres.data() + se.data_off + 0x3Cu);
-    if (raw_align < 0x1000u || raw_align > 0x10000u ||
-        (raw_align & (raw_align - 1u)) != 0u) {
-      raw_align = 0x1000u;
-    }
-    const int32_t src_img_rel =
-        rd_bes32(src_bfres.data() + se.data_off + 0xB0u);
-    const int64_t src_img_off =
-        static_cast<int64_t>(se.data_off + 0xB0u) + src_img_rel;
-    if (src_img_rel == 0 || src_img_off < 0 ||
-        static_cast<size_t>(src_img_off) + img_sz > src_bfres.size())
+    size_t new_name_off = 0u;
+    if (!copy_ftex_record(base_bfres, src_bfres, se.data_off, new_tex_name,
+                          ftex_entries, &new_name_off))
       return false;
 
-    size_t src_mip_off = 0u;
-    if (mip_sz > 0u) {
-      const int32_t src_mip_rel =
-          rd_bes32(src_bfres.data() + se.data_off + 0xB4u);
-      const int64_t abs_mip =
-          static_cast<int64_t>(se.data_off + 0xB4u) + src_mip_rel;
-      if (src_mip_rel == 0 || abs_mip < 0 ||
-          static_cast<size_t>(abs_mip) + mip_sz > src_bfres.size())
-        return false;
-      src_mip_off = static_cast<size_t>(abs_mip);
-    }
-
-    const std::string path_str =
-        rd_bfres_str(src_bfres, se.data_off + 0xACu);
-    const size_t new_name_off = append_bfres_string(base_bfres, new_tex_name);
-    const size_t new_path_off =
-        path_str.empty() ? 0u : append_bfres_string(base_bfres, path_str);
-
-    const size_t new_ftex_off = align_up(base_bfres.size(), 4u);
-    base_bfres.resize(new_ftex_off + 0xC0u, 0u);
-    std::memcpy(base_bfres.data() + new_ftex_off,
-                src_bfres.data() + se.data_off, 0xC0u);
-
-    const size_t new_img_off = align_up(base_bfres.size(), raw_align);
-    base_bfres.resize(new_img_off + img_sz, 0u);
-    std::memcpy(base_bfres.data() + new_img_off,
-                src_bfres.data() + static_cast<size_t>(src_img_off), img_sz);
-
-    size_t new_mip_off = 0u;
-    if (mip_sz > 0u) {
-      new_mip_off = align_up(base_bfres.size(), raw_align);
-      base_bfres.resize(new_mip_off + mip_sz, 0u);
-      std::memcpy(base_bfres.data() + new_mip_off,
-                  src_bfres.data() + src_mip_off, mip_sz);
-    }
-
-    wr_bes32(base_bfres.data() + new_ftex_off + 0xA8u,
-             static_cast<int32_t>(static_cast<int64_t>(new_name_off) -
-                                  static_cast<int64_t>(new_ftex_off + 0xA8u)));
-    wr_bes32(base_bfres.data() + new_ftex_off + 0xACu,
-             new_path_off == 0u
-                 ? 0
-                 : static_cast<int32_t>(
-                       static_cast<int64_t>(new_path_off) -
-                       static_cast<int64_t>(new_ftex_off + 0xACu)));
-    wr_bes32(base_bfres.data() + new_ftex_off + 0xB0u,
-             static_cast<int32_t>(static_cast<int64_t>(new_img_off) -
-                                  static_cast<int64_t>(new_ftex_off + 0xB0u)));
-    wr_bes32(base_bfres.data() + new_ftex_off + 0xB4u,
-             mip_sz == 0u
-                 ? 0
-                 : static_cast<int32_t>(
-                       static_cast<int64_t>(new_mip_off) -
-                       static_cast<int64_t>(new_ftex_off + 0xB4u)));
-    wr_be32(base_bfres.data() + new_ftex_off + 0xB8u, 0u);
-    wr_be32(base_bfres.data() + new_ftex_off + 0xBCu, 0u);
-
-    ftex_entries.push_back({new_tex_name, new_ftex_off});
     suf_to_cloned_tex[suf] = new_tex_name;
     cloned_tex_str_off[new_tex_name] = new_name_off;
   }
@@ -1322,171 +1363,508 @@ bool clone_source_teamcolor_material(std::vector<uint8_t> &base_bfres,
   return true;
 }
 
-bool fix_rival_eye_and_eyelid_materials(std::vector<uint8_t> &bfres) {
-  if (bfres.size() < 0x50u || std::memcmp(bfres.data(), "FRES", 4) != 0)
+// Deep-clones a source FMAT (including RenderInfo, RenderState, ShaderAssign,
+// TexRef, Sampler, ShaderParam + data, UserData, and volatile flags) into
+// dst_bfres, resolving every TexRef against dst_ftex_map.
+bool deep_clone_fmat_from_bfres(
+    std::vector<uint8_t> &dst_bfres, const std::vector<uint8_t> &src_bfres,
+    size_t src_fmat_off, uint16_t dst_sec_idx,
+    const std::unordered_map<std::string, size_t> &dst_ftex_map,
+    size_t &out_new_fmat_off) {
+  if (src_fmat_off == 0u || src_fmat_off + 0x4Cu > src_bfres.size())
     return false;
-  const int32_t fmdl_grp_rel = rd_bes32(bfres.data() + 0x20u);
-  if (fmdl_grp_rel == 0)
-    return false;
-  const auto fmdls =
-      parse_bfres_dict(bfres, 0x20u + static_cast<size_t>(fmdl_grp_rel));
-  if (fmdls.empty())
-    return false;
-  const size_t moff = fmdls[0].data_off;
-  const int32_t fmat_grp_rel = rd_bes32(bfres.data() + moff + 0x18u);
-  if (fmat_grp_rel == 0)
-    return false;
-  const size_t fmat_grp = moff + 0x18u + static_cast<size_t>(fmat_grp_rel);
-  const auto fmat_entries = parse_bfres_dict(bfres, fmat_grp);
 
-  static constexpr uint8_t kEyeOpaRenderState[0x2Cu] = {
-      0x00, 0x00, 0x00, 0x01, 0x00, 0x28, 0x02, 0x42, 0x49, 0x74, 0x97,
-      0x36, 0x00, 0x00, 0x00, 0x06, 0x3f, 0x00, 0x00, 0x00, 0x00, 0xcc,
-      0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x20, 0x01, 0x05, 0x04, 0x00,
-      0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
-  static constexpr uint8_t kEyelidMaskRenderState[0x2Cu] = {
-      0x00, 0x00, 0x00, 0x02, 0x00, 0x28, 0x02, 0x42, 0x49, 0x74, 0x97,
-      0x36, 0x00, 0x00, 0x00, 0x0e, 0x3f, 0x00, 0x00, 0x00, 0x00, 0xcc,
-      0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x20, 0x01, 0x05, 0x04, 0x00,
-      0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
-
-  bool patched_eye = false;
-  bool patched_eyelid = false;
-  for (const auto &me : fmat_entries) {
-    if (me.name != "M_Eye" && me.name != "M_Eyelid")
-      continue;
-    const bool is_eye = (me.name == "M_Eye");
-    const size_t mo = me.data_off;
-    if (mo == 0u || mo + 0x4Cu > bfres.size())
+  auto wr_rel = [&](size_t field_off, size_t target_off) {
+    wr_bes32(dst_bfres.data() + field_off,
+             static_cast<int32_t>(static_cast<int64_t>(target_off) -
+                                  static_cast<int64_t>(field_off)));
+  };
+  auto resolve_rel = [&](size_t field_off, size_t &out_off) -> bool {
+    const int32_t rel = rd_bes32(src_bfres.data() + field_off);
+    if (rel == 0)
       return false;
-
-    const int32_t sa_rel = rd_bes32(bfres.data() + mo + 0x24u);
-    if (sa_rel == 0)
+    const int64_t abs = static_cast<int64_t>(field_off) + rel;
+    if (abs < 0 || static_cast<size_t>(abs) >= src_bfres.size())
       return false;
-    const size_t sa =
-        static_cast<size_t>(static_cast<int64_t>(mo + 0x24u) + sa_rel);
-    if (sa + 0x1Cu > bfres.size())
-      return false;
+    out_off = static_cast<size_t>(abs);
+    return true;
+  };
+  auto read_cstr = [&](size_t off) -> std::string {
+    std::string out;
+    for (size_t i = off; i < src_bfres.size() && src_bfres[i] != 0u; ++i)
+      out.push_back(static_cast<char>(src_bfres[i]));
+    return out;
+  };
 
-    if (rd_bfres_str(bfres, sa + 0x04u) == "gambit_uber_xlu") {
-      const size_t uber_off = append_bfres_string(bfres, "gambit_uber");
-      wr_bes32(bfres.data() + sa + 0x04u,
-               static_cast<int32_t>(static_cast<int64_t>(uber_off) -
-                                    static_cast<int64_t>(sa + 0x04u)));
+  const std::string fmat_name = rd_bfres_str(src_bfres, src_fmat_off + 0x04u);
+  const uint8_t smp_cnt = src_bfres[src_fmat_off + 0x10u];
+  const uint8_t tex_cnt = src_bfres[src_fmat_off + 0x11u];
+  const uint16_t prm_cnt = rd_be16(src_bfres.data() + src_fmat_off + 0x12u);
+  const uint16_t prm_sz = rd_be16(src_bfres.data() + src_fmat_off + 0x16u);
 
-      const int32_t opt_rel = rd_bes32(bfres.data() + sa + 0x18u);
-      if (opt_rel == 0)
+  const size_t new_fmat = align_up(dst_bfres.size(), 4u);
+  dst_bfres.resize(new_fmat + 0x4Cu, 0u);
+  std::memcpy(dst_bfres.data() + new_fmat, src_bfres.data() + src_fmat_off,
+              0x4Cu);
+  wr_be16(dst_bfres.data() + new_fmat + 0x0Cu, dst_sec_idx);
+  const size_t fmat_name_off = append_bfres_string(dst_bfres, fmat_name);
+  wr_rel(new_fmat + 0x04u, fmat_name_off);
+  wr_be32(dst_bfres.data() + new_fmat + 0x48u, 0u);
+
+  // 1. RenderInfo ResDic (+0x1C)
+  size_t src_ri_grp = 0u;
+  if (resolve_rel(src_fmat_off + 0x1Cu, src_ri_grp)) {
+    std::vector<BfresDictEntry> dst_ri;
+    for (const auto &re : parse_bfres_dict(src_bfres, src_ri_grp)) {
+      if (re.data_off == 0u || re.data_off + 8u > src_bfres.size())
         return false;
-      const size_t old_opt_dict =
-          static_cast<size_t>(static_cast<int64_t>(sa + 0x18u) + opt_rel);
-
-      const size_t val_1 = append_bfres_string(bfres, "1");
-      const size_t val_0 = append_bfres_string(bfres, "0");
-      const size_t val_neg1 = append_bfres_string(bfres, "-1");
-
-      std::vector<BfresDictEntry> new_opts;
-      for (const auto &oe : parse_bfres_dict(bfres, old_opt_dict)) {
-        if (oe.name == "enable_xlu_alpha_out" ||
-            oe.name == "enable_xlu_spec" ||
-            oe.name == "enable_color_buffer_blend") {
-          continue;
-        }
-        BfresDictEntry kept = oe;
-        if (oe.name == "enable_shadow_pre_pass") {
-          kept.data_off = val_1;
-        } else if (is_eye) {
-          if (oe.name == "gsys_enable_area_env")
-            kept.data_off = val_0;
-        } else {
-          if (oe.name == "bake_shadow_type")
-            kept.data_off = val_neg1;
-          else if (oe.name == "gambit_paint_indirect_illumination" ||
-                   oe.name == "multi_tex_calc_type_color")
-            kept.data_off = val_0;
-        }
-        new_opts.push_back(std::move(kept));
-      }
-      const size_t new_opt_dict = build_bfres_resdic(bfres, new_opts);
-      wr_be16(bfres.data() + sa + 0x0Eu,
-              static_cast<uint16_t>(new_opts.size()));
-      wr_bes32(bfres.data() + sa + 0x18u,
-               static_cast<int32_t>(static_cast<int64_t>(new_opt_dict) -
-                                    static_cast<int64_t>(sa + 0x18u)));
-    }
-
-    const int32_t rs_rel = rd_bes32(bfres.data() + mo + 0x20u);
-    if (rs_rel == 0)
-      return false;
-    const size_t rs =
-        static_cast<size_t>(static_cast<int64_t>(mo + 0x20u) + rs_rel);
-    if (rs + 0x2Cu > bfres.size())
-      return false;
-    std::memcpy(bfres.data() + rs,
-                is_eye ? kEyeOpaRenderState : kEyelidMaskRenderState, 0x2Cu);
-
-    const int32_t ri_rel = rd_bes32(bfres.data() + mo + 0x1Cu);
-    if (ri_rel != 0) {
-      const size_t ri_dict =
-          static_cast<size_t>(static_cast<int64_t>(mo + 0x1Cu) + ri_rel);
-      const size_t none_off = is_eye ? append_bfres_string(bfres, "none") : 0u;
-      for (const auto &re : parse_bfres_dict(bfres, ri_dict)) {
-        if (re.data_off == 0u || re.data_off + 12u > bfres.size())
-          continue;
-        if (is_eye && re.name == "gsys_priority_hint") {
-          wr_bes32(bfres.data() + re.data_off + 8u,
-                   static_cast<int32_t>(static_cast<int64_t>(none_off) -
-                                        static_cast<int64_t>(re.data_off + 8u)));
-        } else if (!is_eye && re.name == "gsys_priority") {
-          wr_be32(bfres.data() + re.data_off + 8u, 1u);
-        }
-      }
-    }
-
-    const uint16_t pcnt = rd_be16(bfres.data() + mo + 0x12u);
-    const int32_t parr_rel = rd_bes32(bfres.data() + mo + 0x34u);
-    const int32_t pdata_rel = rd_bes32(bfres.data() + mo + 0x3Cu);
-    if (parr_rel != 0 && pdata_rel != 0) {
-      const size_t parr =
-          static_cast<size_t>(static_cast<int64_t>(mo + 0x34u) + parr_rel);
-      const size_t pdata =
-          static_cast<size_t>(static_cast<int64_t>(mo + 0x3Cu) + pdata_rel);
-      for (uint16_t pi = 0u; pi < pcnt; ++pi) {
-        const size_t po = parr + static_cast<size_t>(pi) * 0x14u;
-        if (po + 0x14u > bfres.size())
-          break;
-        const uint8_t psz = bfres[po + 1u];
-        const uint16_t poff = rd_be16(bfres.data() + po + 2u);
-        const std::string pnm = rd_bfres_str(bfres, po + 16u);
-        if (pdata + poff + psz > bfres.size())
-          continue;
-        if (is_eye) {
-          if (pnm == "specular_color" && psz >= 12u) {
-            wr_bef32(bfres.data() + pdata + poff + 0u, 1.0f);
-            wr_bef32(bfres.data() + pdata + poff + 4u, 1.0f);
-            wr_bef32(bfres.data() + pdata + poff + 8u, 1.0f);
-          } else if (pnm == "specular_intensity" && psz >= 4u) {
-            wr_bef32(bfres.data() + pdata + poff, 0.015f);
-          } else if (pnm == "specular_roughness" && psz >= 4u) {
-            wr_bef32(bfres.data() + pdata + poff, 0.2f);
-          } else if (pnm == "light_fresnel_power" && psz >= 4u) {
-            wr_bef32(bfres.data() + pdata + poff, 0.5f);
-          }
-        } else {
-          if (pnm == "specular_color" && psz >= 12u) {
-            wr_bef32(bfres.data() + pdata + poff + 0u, 1.0f);
-            wr_bef32(bfres.data() + pdata + poff + 4u, 1.0f);
-            wr_bef32(bfres.data() + pdata + poff + 8u, 1.0f);
+      const uint16_t arr_cnt = rd_be16(src_bfres.data() + re.data_off + 0u);
+      const uint8_t rtype = src_bfres[re.data_off + 2u];
+      const size_t rec_sz = 8u + static_cast<size_t>(arr_cnt) * 4u;
+      if (re.data_off + rec_sz > src_bfres.size())
+        return false;
+      const size_t dst_ro = align_up(dst_bfres.size(), 4u);
+      dst_bfres.resize(dst_ro + rec_sz, 0u);
+      std::memcpy(dst_bfres.data() + dst_ro,
+                  src_bfres.data() + re.data_off, rec_sz);
+      const size_t rname_off = append_bfres_string(dst_bfres, re.name);
+      wr_rel(dst_ro + 4u, rname_off);
+      if (rtype == 2u) {
+        for (uint16_t k = 0u; k < arr_cnt; ++k) {
+          const size_t sfield = re.data_off + 8u + static_cast<size_t>(k) * 4u;
+          if (rd_bes32(src_bfres.data() + sfield) != 0) {
+            const size_t voff =
+                append_bfres_string(dst_bfres, rd_bfres_str(src_bfres, sfield));
+            wr_rel(dst_ro + 8u + static_cast<size_t>(k) * 4u, voff);
           }
         }
       }
+      dst_ri.push_back({re.name, dst_ro});
     }
-
-    if (is_eye)
-      patched_eye = true;
-    else
-      patched_eyelid = true;
+    const size_t new_ri_grp = build_bfres_resdic(dst_bfres, dst_ri);
+    wr_rel(new_fmat + 0x1Cu, new_ri_grp);
   }
-  return patched_eye && patched_eyelid;
+
+  // 2. RenderState (+0x20, 0x2C bytes)
+  size_t src_rs = 0u;
+  if (resolve_rel(src_fmat_off + 0x20u, src_rs)) {
+    if (src_rs + 0x2Cu > src_bfres.size())
+      return false;
+    const size_t dst_rs = align_up(dst_bfres.size(), 4u);
+    dst_bfres.resize(dst_rs + 0x2Cu, 0u);
+    std::memcpy(dst_bfres.data() + dst_rs, src_bfres.data() + src_rs, 0x2Cu);
+    wr_rel(new_fmat + 0x20u, dst_rs);
+  }
+
+  // 3. ShaderAssign (+0x24, 0x1C bytes)
+  size_t src_sa = 0u;
+  if (resolve_rel(src_fmat_off + 0x24u, src_sa)) {
+    if (src_sa + 0x1Cu > src_bfres.size())
+      return false;
+    const size_t dst_sa = align_up(dst_bfres.size(), 4u);
+    dst_bfres.resize(dst_sa + 0x1Cu, 0u);
+    std::memcpy(dst_bfres.data() + dst_sa, src_bfres.data() + src_sa, 0x1Cu);
+
+    if (rd_bes32(src_bfres.data() + src_sa + 0x00u) != 0) {
+      const size_t o =
+          append_bfres_string(dst_bfres, rd_bfres_str(src_bfres, src_sa + 0x00u));
+      wr_rel(dst_sa + 0x00u, o);
+    }
+    if (rd_bes32(src_bfres.data() + src_sa + 0x04u) != 0) {
+      const size_t o =
+          append_bfres_string(dst_bfres, rd_bfres_str(src_bfres, src_sa + 0x04u));
+      wr_rel(dst_sa + 0x04u, o);
+    }
+    for (size_t doff : {size_t{0x10u}, size_t{0x14u}, size_t{0x18u}}) {
+      size_t src_sub = 0u;
+      if (!resolve_rel(src_sa + doff, src_sub))
+        continue;
+      std::vector<BfresDictEntry> sub_entries;
+      for (const auto &e : parse_bfres_dict(src_bfres, src_sub)) {
+        const size_t voff =
+            append_bfres_string(dst_bfres, read_cstr(e.data_off));
+        sub_entries.push_back({e.name, voff});
+      }
+      const size_t new_sub = build_bfres_resdic(dst_bfres, sub_entries);
+      wr_rel(dst_sa + doff, new_sub);
+    }
+    wr_rel(new_fmat + 0x24u, dst_sa);
+  }
+
+  // 4. TexRef array (+0x28, tex_cnt * 8 bytes)
+  size_t src_tarr = 0u;
+  if (tex_cnt > 0u && resolve_rel(src_fmat_off + 0x28u, src_tarr)) {
+    const size_t arr_sz = static_cast<size_t>(tex_cnt) * 8u;
+    if (src_tarr + arr_sz > src_bfres.size())
+      return false;
+    const size_t dst_tarr = align_up(dst_bfres.size(), 4u);
+    dst_bfres.resize(dst_tarr + arr_sz, 0u);
+    for (uint8_t ti = 0u; ti < tex_cnt; ++ti) {
+      const size_t sslot = src_tarr + static_cast<size_t>(ti) * 8u;
+      const size_t dslot = dst_tarr + static_cast<size_t>(ti) * 8u;
+      const std::string tnm = rd_bfres_str(src_bfres, sslot);
+      const auto it = dst_ftex_map.find(tnm);
+      if (it == dst_ftex_map.end())
+        return false;
+      const size_t tnm_off = append_bfres_string(dst_bfres, tnm);
+      wr_rel(dslot + 0u, tnm_off);
+      wr_rel(dslot + 4u, it->second);
+    }
+    wr_rel(new_fmat + 0x28u, dst_tarr);
+  }
+
+  // 5. Sampler array (+0x2C, smp_cnt * 0x18 bytes) + Sampler ResDic (+0x30)
+  size_t src_sarr = 0u, dst_sarr = 0u;
+  if (smp_cnt > 0u && resolve_rel(src_fmat_off + 0x2Cu, src_sarr)) {
+    const size_t arr_sz = static_cast<size_t>(smp_cnt) * 0x18u;
+    if (src_sarr + arr_sz > src_bfres.size())
+      return false;
+    dst_sarr = align_up(dst_bfres.size(), 4u);
+    dst_bfres.resize(dst_sarr + arr_sz, 0u);
+    std::memcpy(dst_bfres.data() + dst_sarr, src_bfres.data() + src_sarr, arr_sz);
+    for (uint8_t si = 0u; si < smp_cnt; ++si) {
+      const size_t sso = src_sarr + static_cast<size_t>(si) * 0x18u;
+      const size_t dso = dst_sarr + static_cast<size_t>(si) * 0x18u;
+      if (rd_bes32(src_bfres.data() + sso + 0x10u) != 0) {
+        const size_t o =
+            append_bfres_string(dst_bfres, rd_bfres_str(src_bfres, sso + 0x10u));
+        wr_rel(dso + 0x10u, o);
+      }
+    }
+    wr_rel(new_fmat + 0x2Cu, dst_sarr);
+
+    size_t src_sdict = 0u;
+    if (resolve_rel(src_fmat_off + 0x30u, src_sdict)) {
+      std::vector<BfresDictEntry> sd_entries;
+      for (const auto &se : parse_bfres_dict(src_bfres, src_sdict)) {
+        const size_t idx = (se.data_off >= src_sarr)
+                               ? ((se.data_off - src_sarr) / 0x18u)
+                               : 0u;
+        sd_entries.push_back({se.name, dst_sarr + idx * 0x18u});
+      }
+      const size_t new_sdict = build_bfres_resdic(dst_bfres, sd_entries);
+      wr_rel(new_fmat + 0x30u, new_sdict);
+    }
+  }
+
+  // 6. ShaderParam array (+0x34, prm_cnt * 0x14 bytes) + ResDic (+0x38) + data (+0x3C)
+  size_t src_parr = 0u, dst_parr = 0u;
+  if (prm_cnt > 0u && resolve_rel(src_fmat_off + 0x34u, src_parr)) {
+    const size_t arr_sz = static_cast<size_t>(prm_cnt) * 0x14u;
+    if (src_parr + arr_sz > src_bfres.size())
+      return false;
+    dst_parr = align_up(dst_bfres.size(), 4u);
+    dst_bfres.resize(dst_parr + arr_sz, 0u);
+    std::memcpy(dst_bfres.data() + dst_parr, src_bfres.data() + src_parr, arr_sz);
+    for (uint16_t pi = 0u; pi < prm_cnt; ++pi) {
+      const size_t spo = src_parr + static_cast<size_t>(pi) * 0x14u;
+      const size_t dpo = dst_parr + static_cast<size_t>(pi) * 0x14u;
+      if (rd_bes32(src_bfres.data() + spo + 0x10u) != 0) {
+        const size_t o =
+            append_bfres_string(dst_bfres, rd_bfres_str(src_bfres, spo + 0x10u));
+        wr_rel(dpo + 0x10u, o);
+      }
+    }
+    wr_rel(new_fmat + 0x34u, dst_parr);
+
+    size_t src_pdict = 0u;
+    if (resolve_rel(src_fmat_off + 0x38u, src_pdict)) {
+      std::vector<BfresDictEntry> pd_entries;
+      for (const auto &pe : parse_bfres_dict(src_bfres, src_pdict)) {
+        const size_t idx = (pe.data_off >= src_parr)
+                               ? ((pe.data_off - src_parr) / 0x14u)
+                               : 0u;
+        pd_entries.push_back({pe.name, dst_parr + idx * 0x14u});
+      }
+      const size_t new_pdict = build_bfres_resdic(dst_bfres, pd_entries);
+      wr_rel(new_fmat + 0x38u, new_pdict);
+    }
+
+    size_t src_pdata = 0u;
+    if (prm_sz > 0u && resolve_rel(src_fmat_off + 0x3Cu, src_pdata)) {
+      if (src_pdata + prm_sz > src_bfres.size())
+        return false;
+      const size_t dst_pdata = align_up(dst_bfres.size(), 4u);
+      dst_bfres.resize(dst_pdata + prm_sz, 0u);
+      std::memcpy(dst_bfres.data() + dst_pdata, src_bfres.data() + src_pdata,
+                  prm_sz);
+      wr_rel(new_fmat + 0x3Cu, dst_pdata);
+    }
+  }
+
+  // 7. UserData ResDic (+0x40)
+  size_t src_ud_grp = 0u;
+  if (resolve_rel(src_fmat_off + 0x40u, src_ud_grp)) {
+    std::vector<BfresDictEntry> dst_ud;
+    for (const auto &ue : parse_bfres_dict(src_bfres, src_ud_grp)) {
+      if (ue.data_off == 0u || ue.data_off + 8u > src_bfres.size())
+        return false;
+      const uint16_t ucnt = rd_be16(src_bfres.data() + ue.data_off + 4u);
+      const uint8_t utype = src_bfres[ue.data_off + 6u];
+      const size_t rec_sz = 8u + static_cast<size_t>(ucnt) * 4u;
+      if (ue.data_off + rec_sz > src_bfres.size())
+        return false;
+      const size_t dst_uo = align_up(dst_bfres.size(), 4u);
+      dst_bfres.resize(dst_uo + rec_sz, 0u);
+      std::memcpy(dst_bfres.data() + dst_uo, src_bfres.data() + ue.data_off,
+                  rec_sz);
+      const size_t uname_off = append_bfres_string(dst_bfres, ue.name);
+      wr_rel(dst_uo + 0u, uname_off);
+      if (utype == 2u || utype == 3u) {
+        for (uint16_t k = 0u; k < ucnt; ++k) {
+          const size_t sfield = ue.data_off + 8u + static_cast<size_t>(k) * 4u;
+          if (rd_bes32(src_bfres.data() + sfield) != 0) {
+            const size_t voff =
+                append_bfres_string(dst_bfres, rd_bfres_str(src_bfres, sfield));
+            wr_rel(dst_uo + 8u + static_cast<size_t>(k) * 4u, voff);
+          }
+        }
+      }
+      dst_ud.push_back({ue.name, dst_uo});
+    }
+    const size_t new_ud_grp = build_bfres_resdic(dst_bfres, dst_ud);
+    wr_rel(new_fmat + 0x40u, new_ud_grp);
+  }
+
+  // 8. Volatile flags (+0x44)
+  size_t src_vol = 0u;
+  if (resolve_rel(src_fmat_off + 0x44u, src_vol)) {
+    const size_t vbytes =
+        std::max<size_t>(4u, align_up((static_cast<size_t>(prm_cnt) + 7u) / 8u, 4u));
+    const size_t dst_vol = align_up(dst_bfres.size(), 4u);
+    dst_bfres.resize(dst_vol + vbytes, 0u);
+    if (src_vol + vbytes <= src_bfres.size()) {
+      std::memcpy(dst_bfres.data() + dst_vol, src_bfres.data() + src_vol, vbytes);
+    }
+    wr_rel(new_fmat + 0x44u, dst_vol);
+  }
+
+  out_new_fmat_off = new_fmat;
+  return true;
+}
+
+// Upgrades Rival00 (Octoling) EXT Gambit_UBER.bfsha, missing *_MltA FTEXs,
+// FMATs (M_Body, M_Eye, M_Eyelid, M_TeamColor), and body__M_Eye Z offset to
+// match Player00's Gambit_UBER shader archive so opaque eye + masked eyelid
+// rendering works identically to Inkling Girl.
+bool upgrade_rival_materials_to_player00_uber(
+    std::vector<uint8_t> &base_bfres, const std::vector<uint8_t> &p00_bfres) {
+  if (base_bfres.size() < 0x54u || p00_bfres.size() < 0x54u ||
+      std::memcmp(base_bfres.data(), "FRES", 4) != 0 ||
+      std::memcmp(p00_bfres.data(), "FRES", 4) != 0) {
+    return false;
+  }
+
+  // 1. Replace EXT Gambit_UBER.bfsha with Player00's Gambit_UBER.bfsha
+  const int32_t dst_ext_rel = rd_bes32(base_bfres.data() + 0x4Cu);
+  const int32_t src_ext_rel = rd_bes32(p00_bfres.data() + 0x4Cu);
+  if (dst_ext_rel == 0 || src_ext_rel == 0)
+    return false;
+  size_t dst_eo = 0u, src_eo = 0u;
+  if (!lookup_bfres_resdic(base_bfres, 0x4Cu + static_cast<size_t>(dst_ext_rel),
+                           "Gambit_UBER.bfsha", &dst_eo) ||
+      !lookup_bfres_resdic(p00_bfres, 0x4Cu + static_cast<size_t>(src_ext_rel),
+                           "Gambit_UBER.bfsha", &src_eo)) {
+    return false;
+  }
+  if (dst_eo + 8u > base_bfres.size() || src_eo + 8u > p00_bfres.size())
+    return false;
+  const int32_t src_dr = rd_bes32(p00_bfres.data() + src_eo);
+  const uint32_t src_sz = rd_be32(p00_bfres.data() + src_eo + 4u);
+  const int64_t src_data_abs = static_cast<int64_t>(src_eo) + src_dr;
+  if (src_dr == 0 || src_sz == 0u || src_data_abs < 0 ||
+      static_cast<size_t>(src_data_abs) + src_sz > p00_bfres.size()) {
+    return false;
+  }
+  const int32_t dst_dr = rd_bes32(base_bfres.data() + dst_eo);
+  const uint32_t dst_sz = rd_be32(base_bfres.data() + dst_eo + 4u);
+  const int64_t dst_data_abs = static_cast<int64_t>(dst_eo) + dst_dr;
+  if (dst_dr != 0 && dst_data_abs > 0 && src_sz <= dst_sz &&
+      (static_cast<size_t>(dst_data_abs) & 0xFFFu) == 0u &&
+      static_cast<size_t>(dst_data_abs) + dst_sz <= base_bfres.size()) {
+    const size_t dst_data_off = static_cast<size_t>(dst_data_abs);
+    std::memcpy(base_bfres.data() + dst_data_off,
+                p00_bfres.data() + static_cast<size_t>(src_data_abs), src_sz);
+    if (dst_sz > src_sz) {
+      std::memset(base_bfres.data() + dst_data_off + src_sz, 0, dst_sz - src_sz);
+    }
+    wr_be32(base_bfres.data() + dst_eo + 4u, src_sz);
+  } else {
+    const size_t new_sha_off = align_up(base_bfres.size(), 0x1000u);
+    base_bfres.resize(new_sha_off + src_sz, 0u);
+    std::memcpy(base_bfres.data() + new_sha_off,
+                p00_bfres.data() + static_cast<size_t>(src_data_abs), src_sz);
+    wr_bes32(base_bfres.data() + dst_eo,
+             static_cast<int32_t>(static_cast<int64_t>(new_sha_off) -
+                                  static_cast<int64_t>(dst_eo)));
+    wr_be32(base_bfres.data() + dst_eo + 4u, src_sz);
+  }
+
+  // 2. Clone M_Body_MltA and M_Eyelid_MltA from Player00 into Rival00 FTEX dict
+  const int32_t dst_ftex_rel = rd_bes32(base_bfres.data() + 0x24u);
+  if (dst_ftex_rel == 0)
+    return false;
+  std::vector<BfresDictEntry> ftex_entries =
+      parse_bfres_dict(base_bfres, 0x24u + static_cast<size_t>(dst_ftex_rel));
+  auto has_ftex = [&](const std::string &nm) {
+    for (const auto &te : ftex_entries) {
+      if (te.name == nm)
+        return true;
+    }
+    return false;
+  };
+  for (const char *mlta_name : {"M_Body_MltA", "M_Eyelid_MltA"}) {
+    if (!has_ftex(mlta_name) &&
+        !clone_single_ftex(base_bfres, p00_bfres, mlta_name, mlta_name,
+                           ftex_entries)) {
+      return false;
+    }
+  }
+  const size_t new_ftex_grp = build_bfres_resdic(base_bfres, ftex_entries);
+  wr_bes32(base_bfres.data() + 0x24u,
+           static_cast<int32_t>(static_cast<int64_t>(new_ftex_grp) - 0x24));
+  wr_be16(base_bfres.data() + 0x52u,
+          static_cast<uint16_t>(ftex_entries.size()));
+
+  std::unordered_map<std::string, size_t> dst_ftex_map;
+  dst_ftex_map.reserve(ftex_entries.size());
+  for (const auto &te : ftex_entries)
+    dst_ftex_map[te.name] = te.data_off;
+
+  // 3. Replace Rival00's M_Body, M_Eye, M_Eyelid, M_TeamColor with Player00's
+  const int32_t dst_fg = rd_bes32(base_bfres.data() + 0x20u);
+  const int32_t src_fg = rd_bes32(p00_bfres.data() + 0x20u);
+  if (dst_fg == 0 || src_fg == 0)
+    return false;
+  const auto dst_fmdls =
+      parse_bfres_dict(base_bfres, 0x20u + static_cast<size_t>(dst_fg));
+  const auto src_fmdls =
+      parse_bfres_dict(p00_bfres, 0x20u + static_cast<size_t>(src_fg));
+  if (dst_fmdls.empty() || src_fmdls.empty())
+    return false;
+  const size_t dst_moff = dst_fmdls[0].data_off;
+  const size_t src_moff = src_fmdls[0].data_off;
+  const int32_t dst_mg_rel = rd_bes32(base_bfres.data() + dst_moff + 0x18u);
+  const int32_t src_mg_rel = rd_bes32(p00_bfres.data() + src_moff + 0x18u);
+  if (dst_mg_rel == 0 || src_mg_rel == 0)
+    return false;
+  const size_t src_mg = src_moff + 0x18u + static_cast<size_t>(src_mg_rel);
+  std::unordered_map<std::string, size_t> p00_fmat_map;
+  for (const auto &me : parse_bfres_dict(p00_bfres, src_mg))
+    p00_fmat_map[me.name] = me.data_off;
+
+  std::vector<BfresDictEntry> fmat_entries = parse_bfres_dict(
+      base_bfres, dst_moff + 0x18u + static_cast<size_t>(dst_mg_rel));
+  for (auto &me : fmat_entries) {
+    const auto it = p00_fmat_map.find(me.name);
+    if (it == p00_fmat_map.end() || me.data_off + 0x0Eu > base_bfres.size())
+      return false;
+    const uint16_t orig_sec_idx =
+        rd_be16(base_bfres.data() + me.data_off + 0x0Cu);
+    size_t cloned_fmat = 0u;
+    if (!deep_clone_fmat_from_bfres(base_bfres, p00_bfres, it->second,
+                                    orig_sec_idx, dst_ftex_map, cloned_fmat)) {
+      return false;
+    }
+    me.data_off = cloned_fmat;
+  }
+  const size_t new_fmat_grp = build_bfres_resdic(base_bfres, fmat_entries);
+  wr_bes32(base_bfres.data() + dst_moff + 0x18u,
+           static_cast<int32_t>(static_cast<int64_t>(new_fmat_grp) -
+                                static_cast<int64_t>(dst_moff + 0x18u)));
+  wr_be16(base_bfres.data() + dst_moff + 0x24u,
+          static_cast<uint16_t>(fmat_entries.size()));
+
+  // 4. Recede Rival00 body__M_Eye slightly (z -= 0.005) behind body__M_Eyelid
+  // to match Player00__M_Eye [0.842, 1.897] vs Player00__M_Eyelid [0.847, 1.902].
+  const int32_t dst_sg_rel = rd_bes32(base_bfres.data() + dst_moff + 0x14u);
+  const int32_t dst_fv_rel = rd_bes32(base_bfres.data() + dst_moff + 0x10u);
+  if (dst_sg_rel != 0 && dst_fv_rel != 0) {
+    size_t eye_so = 0u;
+    if (lookup_bfres_resdic(
+            base_bfres, dst_moff + 0x14u + static_cast<size_t>(dst_sg_rel),
+            "body__M_Eye", &eye_so) &&
+        eye_so + 0x14u <= base_bfres.size()) {
+      const uint16_t vtx_idx = rd_be16(base_bfres.data() + eye_so + 0x12u);
+      const size_t fvtx_arr = dst_moff + 0x10u + static_cast<size_t>(dst_fv_rel);
+      const size_t voff = fvtx_arr + static_cast<size_t>(vtx_idx) * 0x20u;
+      if (voff + 0x20u <= base_bfres.size()) {
+        const uint32_t vcnt = rd_be32(base_bfres.data() + voff + 8u);
+        const int32_t barr_rel = rd_bes32(base_bfres.data() + voff + 0x18u);
+        const size_t barr = voff + 0x18u + static_cast<size_t>(barr_rel);
+        if (barr_rel != 0 && barr + 0x18u <= base_bfres.size()) {
+          const uint16_t st0 = rd_be16(base_bfres.data() + barr + 12u);
+          const int32_t drel0 = rd_bes32(base_bfres.data() + barr + 20u);
+          const int64_t doff0 = static_cast<int64_t>(barr + 20u) + drel0;
+          if (st0 >= 12u && drel0 != 0 && doff0 > 0 &&
+              static_cast<size_t>(doff0) + static_cast<size_t>(vcnt) * st0 <=
+                  base_bfres.size()) {
+            for (uint32_t vi = 0u; vi < vcnt; ++vi) {
+              const size_t zoff =
+                  static_cast<size_t>(doff0) + static_cast<size_t>(vi) * st0 + 8u;
+              const float z = rd_bef32(base_bfres.data() + zoff);
+              wr_bef32(base_bfres.data() + zoff, z - 0.005f);
+            }
+          }
+        }
+      }
+    }
+
+    // 5. Player00 Gambit_UBER.bfsha only compiles M_TeamColor for
+    // vtxSkinCount = 0 or 3; reduce Rival00 body__M_TeamColor from 4 -> 3.
+    size_t body_tc_so = 0u;
+    if (lookup_bfres_resdic(
+            base_bfres, dst_moff + 0x14u + static_cast<size_t>(dst_sg_rel),
+            "body__M_TeamColor", &body_tc_so) &&
+        body_tc_so + 0x18u <= base_bfres.size()) {
+      base_bfres[body_tc_so + 0x16u] = 3u;
+      const uint16_t bvidx = rd_be16(base_bfres.data() + body_tc_so + 0x12u);
+      const size_t fvtx_arr = dst_moff + 0x10u + static_cast<size_t>(dst_fv_rel);
+      const size_t bvoff = fvtx_arr + static_cast<size_t>(bvidx) * 0x20u;
+      if (bvoff + 0x20u <= base_bfres.size()) {
+        const uint8_t acnt = base_bfres[bvoff + 4u];
+        const uint8_t bcnt = base_bfres[bvoff + 5u];
+        const uint32_t bvcnt = rd_be32(base_bfres.data() + bvoff + 8u);
+        const int32_t aarr_rel = rd_bes32(base_bfres.data() + bvoff + 0x10u);
+        const int32_t barr_rel = rd_bes32(base_bfres.data() + bvoff + 0x18u);
+        const size_t aarr = bvoff + 0x10u + static_cast<size_t>(aarr_rel);
+        const size_t barr = bvoff + 0x18u + static_cast<size_t>(barr_rel);
+        uint8_t w0_buf = 255u;
+        for (uint8_t ai = 0u; ai < acnt; ++ai) {
+          const size_t ao = aarr + static_cast<size_t>(ai) * 0x0Cu;
+          if (rd_bfres_str(base_bfres, ao) == "_w0") {
+            w0_buf = base_bfres[ao + 4u];
+            break;
+          }
+        }
+        if (w0_buf < bcnt && barr + (static_cast<size_t>(w0_buf) + 1u) * 0x18u <= base_bfres.size()) {
+          const size_t wbo = barr + static_cast<size_t>(w0_buf) * 0x18u;
+          const uint16_t wst = rd_be16(base_bfres.data() + wbo + 12u);
+          const int32_t wdrel = rd_bes32(base_bfres.data() + wbo + 20u);
+          const int64_t wdoff = static_cast<int64_t>(wbo + 20u) + wdrel;
+          if (wst >= 4u && wdrel != 0 && wdoff > 0 &&
+              static_cast<size_t>(wdoff) + static_cast<size_t>(bvcnt) * wst <=
+                  base_bfres.size()) {
+            for (uint32_t vi = 0u; vi < bvcnt; ++vi) {
+              uint8_t *w =
+                  base_bfres.data() + static_cast<size_t>(wdoff) + static_cast<size_t>(vi) * wst;
+              if (w[3] > 0u) {
+                uint8_t best = 0u;
+                if (w[1] > w[best])
+                  best = 1u;
+                if (w[2] > w[best])
+                  best = 2u;
+                w[best] = static_cast<uint8_t>(
+                    std::min<uint32_t>(255u, static_cast<uint32_t>(w[best]) + w[3]));
+                w[3] = 0u;
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  return true;
 }
 
 bool add_cloned_hair_fshp_and_fvtx(std::vector<uint8_t> &bfres,
@@ -1936,6 +2314,336 @@ void extract_hair_vertices_only(
   }
 }
 
+// Upgrades Rival00 (Octoling) or Player01 (Boy) FSKL so GirlNative classic
+// tentacles (Hair1_L..4_L, Hair1_R..4_R, nape1..2) retain live skeletal
+// animation weights instead of being frozen statically onto the head bone.
+// Populates out_smooth_remap[src_smooth_idx] = dst_smooth_idx.
+bool upgrade_fskl_for_girl_hair(std::vector<uint8_t> &base_bfres,
+                                 const std::vector<uint8_t> &girl_bfres,
+                                 BodyModelId target_body,
+                                 std::array<uint8_t, 64> &out_smooth_remap) {
+  for (size_t i = 0; i < out_smooth_remap.size(); ++i)
+    out_smooth_remap[i] = static_cast<uint8_t>(i);
+  if (target_body == BodyModelId::Girl)
+    return true;
+
+  auto parse_fskl = [](const std::vector<uint8_t> &b, size_t &skl,
+                       uint16_t &bcnt, uint16_t &smcnt, uint16_t &rgcnt,
+                       size_t &bdict, size_t &barr, size_t &marr,
+                       size_t &iarr) -> bool {
+    const int32_t fg = rd_bes32(b.data() + 0x20u);
+    if (!fg)
+      return false;
+    const auto fmdls = parse_bfres_dict(b, 0x20u + static_cast<size_t>(fg));
+    if (fmdls.empty())
+      return false;
+    const size_t mo = fmdls[0].data_off;
+    const int32_t sr = rd_bes32(b.data() + mo + 0x0Cu);
+    if (!sr)
+      return false;
+    skl = mo + 0x0Cu + static_cast<size_t>(sr);
+    if (skl + 0x20u > b.size())
+      return false;
+    bcnt = rd_be16(b.data() + skl + 0x08u);
+    smcnt = rd_be16(b.data() + skl + 0x0Au);
+    rgcnt = rd_be16(b.data() + skl + 0x0Cu);
+    bdict = skl + 0x10u + static_cast<size_t>(rd_bes32(b.data() + skl + 0x10u));
+    barr = skl + 0x14u + static_cast<size_t>(rd_bes32(b.data() + skl + 0x14u));
+    marr = skl + 0x18u + static_cast<size_t>(rd_bes32(b.data() + skl + 0x18u));
+    iarr = skl + 0x1Cu + static_cast<size_t>(rd_bes32(b.data() + skl + 0x1Cu));
+    return barr + static_cast<size_t>(bcnt) * 0x40u <= b.size() &&
+           marr + static_cast<size_t>(smcnt + rgcnt) * 2u <= b.size() &&
+           iarr + static_cast<size_t>(smcnt) * 48u <= b.size();
+  };
+
+  size_t g_skl = 0, g_bdict = 0, g_barr = 0, g_marr = 0, g_iarr = 0;
+  uint16_t g_bcnt = 0, g_smcnt = 0, g_rgcnt = 0;
+  if (!parse_fskl(girl_bfres, g_skl, g_bcnt, g_smcnt, g_rgcnt, g_bdict, g_barr,
+                  g_marr, g_iarr))
+    return false;
+
+  size_t b_skl = 0, b_bdict = 0, b_barr = 0, b_marr = 0, b_iarr = 0;
+  uint16_t b_bcnt = 0, b_smcnt = 0, b_rgcnt = 0;
+  if (!parse_fskl(base_bfres, b_skl, b_bcnt, b_smcnt, b_rgcnt, b_bdict, b_barr,
+                  b_marr, b_iarr))
+    return false;
+
+  struct GirlHairBoneSpec {
+    uint16_t girl_bone_idx;
+    uint16_t girl_smooth_idx;
+    const char *name;
+    uint16_t rival_bone_idx;
+    int16_t rival_parent;
+    int16_t boy_parent;
+  };
+  static constexpr GirlHairBoneSpec kSpecs[10] = {
+      {22u, 21u, "Hair1_L", 22u, 21, 21}, {23u, 22u, "Hair2_L", 23u, 22, 22},
+      {24u, 23u, "Hair3_L", 24u, 23, 23}, {25u, 24u, "Hair4_L", 25u, 24, 24},
+      {26u, 25u, "Hair1_R", 26u, 21, 21}, {27u, 26u, "Hair2_R", 27u, 26, 26},
+      {28u, 27u, "Hair3_R", 28u, 27, 27}, {29u, 28u, "Hair4_R", 29u, 28, 28},
+      {40u, 31u, "nape1", 40u, 21, 21},   {41u, 32u, "nape2", 41u, 40, 65},
+  };
+  for (const auto &sp : kSpecs) {
+    if (sp.girl_bone_idx >= g_bcnt || sp.girl_smooth_idx >= g_smcnt)
+      return false;
+  }
+
+  if (target_body == BodyModelId::Octoling) {
+    if (b_bcnt < 42u)
+      return false;
+    // Append the 10 smooth matrix slots after Rival00's 45 existing smooth
+    // slots, keeping all 0..44 body/face/eye indices identical and shifting
+    // rigid slot 45 ('head') to 55.
+    const uint16_t new_smcnt = static_cast<uint16_t>(b_smcnt + 10u);
+    const size_t new_marr = align_up(base_bfres.size(), 4u);
+    base_bfres.resize(new_marr +
+                          static_cast<size_t>(new_smcnt + b_rgcnt) * 2u,
+                      0u);
+    std::memcpy(base_bfres.data() + new_marr, base_bfres.data() + b_marr,
+                static_cast<size_t>(b_smcnt) * 2u);
+    if (b_rgcnt > 0u) {
+      std::memcpy(base_bfres.data() + new_marr +
+                      static_cast<size_t>(new_smcnt) * 2u,
+                  base_bfres.data() + b_marr +
+                      static_cast<size_t>(b_smcnt) * 2u,
+                  static_cast<size_t>(b_rgcnt) * 2u);
+    }
+
+    const size_t new_iarr = align_up(base_bfres.size(), 4u);
+    base_bfres.resize(new_iarr + static_cast<size_t>(new_smcnt) * 48u, 0u);
+    std::memcpy(base_bfres.data() + new_iarr, base_bfres.data() + b_iarr,
+                static_cast<size_t>(b_smcnt) * 48u);
+
+    for (uint16_t k = 0u; k < 10u; ++k) {
+      const auto &sp = kSpecs[k];
+      const uint16_t dst_sm = static_cast<uint16_t>(b_smcnt + k);
+      const size_t g_bo = g_barr + static_cast<size_t>(sp.girl_bone_idx) * 0x40u;
+      const size_t r_bo = b_barr + static_cast<size_t>(sp.rival_bone_idx) * 0x40u;
+      // Copy flags + transforms (offset 0x10..0x40) and set smooth index
+      std::memcpy(base_bfres.data() + r_bo + 0x10u,
+                  girl_bfres.data() + g_bo + 0x10u, 0x30u);
+      wr_be16(base_bfres.data() + r_bo + 0x06u,
+              static_cast<uint16_t>(sp.rival_parent));
+      wr_be16(base_bfres.data() + r_bo + 0x08u, dst_sm);
+      wr_be16(base_bfres.data() + new_marr + static_cast<size_t>(dst_sm) * 2u,
+              sp.rival_bone_idx);
+      std::memcpy(base_bfres.data() + new_iarr + static_cast<size_t>(dst_sm) * 48u,
+                  girl_bfres.data() + g_iarr +
+                      static_cast<size_t>(sp.girl_smooth_idx) * 48u,
+                  48u);
+      out_smooth_remap[sp.girl_smooth_idx] = static_cast<uint8_t>(dst_sm);
+    }
+    wr_be16(base_bfres.data() + b_skl + 0x0Au, new_smcnt);
+    wr_bes32(base_bfres.data() + b_skl + 0x18u,
+             static_cast<int32_t>(static_cast<int64_t>(new_marr) -
+                                  static_cast<int64_t>(b_skl + 0x18u)));
+    wr_bes32(base_bfres.data() + b_skl + 0x1Cu,
+             static_cast<int32_t>(static_cast<int64_t>(new_iarr) -
+                                  static_cast<int64_t>(b_skl + 0x1Cu)));
+    return true;
+  }
+
+  if (target_body == BodyModelId::Boy) {
+    if (b_bcnt < 29u || b_smcnt < 28u)
+      return false;
+    // Reuse Boy's 7 unused hair bone slots [22..28] (smooth 21..27, verified
+    // unreferenced by any Boy body/clothing/face mesh) and append 3 bones at
+    // [b_bcnt..b_bcnt+2] (smooth b_smcnt..b_smcnt+2) so ZERO body/face bone
+    // indices [0..21, 29..63] move!
+    const uint16_t extra_base_bone = b_bcnt;
+    const uint16_t new_bcnt = static_cast<uint16_t>(b_bcnt + 3u);
+    const uint16_t new_smcnt = static_cast<uint16_t>(b_smcnt + 3u);
+
+    std::vector<size_t> new_name_offs(10u, 0u);
+    for (size_t k = 0u; k < 10u; ++k)
+      new_name_offs[k] = append_bfres_string(base_bfres, kSpecs[k].name);
+
+    const size_t new_barr = align_up(base_bfres.size(), 4u);
+    base_bfres.resize(new_barr + static_cast<size_t>(new_bcnt) * 0x40u, 0u);
+    std::memcpy(base_bfres.data() + new_barr, base_bfres.data() + b_barr,
+                static_cast<size_t>(b_bcnt) * 0x40u);
+    const int64_t barr_delta =
+        static_cast<int64_t>(b_barr) - static_cast<int64_t>(new_barr);
+    for (uint16_t bi = 0u; bi < b_bcnt; ++bi) {
+      const size_t bo = new_barr + static_cast<size_t>(bi) * 0x40u;
+      const int32_t nr = rd_bes32(base_bfres.data() + bo);
+      if (nr != 0)
+        wr_bes32(base_bfres.data() + bo,
+                 static_cast<int32_t>(static_cast<int64_t>(nr) + barr_delta));
+    }
+
+    const size_t new_marr = align_up(base_bfres.size(), 4u);
+    base_bfres.resize(new_marr +
+                          static_cast<size_t>(new_smcnt + b_rgcnt) * 2u,
+                      0u);
+    std::memcpy(base_bfres.data() + new_marr, base_bfres.data() + b_marr,
+                static_cast<size_t>(b_smcnt) * 2u);
+    if (b_rgcnt > 0u) {
+      std::memcpy(base_bfres.data() + new_marr +
+                      static_cast<size_t>(new_smcnt) * 2u,
+                  base_bfres.data() + b_marr +
+                      static_cast<size_t>(b_smcnt) * 2u,
+                  static_cast<size_t>(b_rgcnt) * 2u);
+    }
+
+    const size_t new_iarr = align_up(base_bfres.size(), 4u);
+    base_bfres.resize(new_iarr + static_cast<size_t>(new_smcnt) * 48u, 0u);
+    std::memcpy(base_bfres.data() + new_iarr, base_bfres.data() + b_iarr,
+                static_cast<size_t>(b_smcnt) * 48u);
+
+    for (uint16_t k = 0u; k < 10u; ++k) {
+      const auto &sp = kSpecs[k];
+      const uint16_t dst_bone = (k < 7u)
+                                    ? static_cast<uint16_t>(22u + k)
+                                    : static_cast<uint16_t>(extra_base_bone +
+                                                            (k - 7u));
+      const uint16_t dst_sm = (k < 7u)
+                                  ? static_cast<uint16_t>(21u + k)
+                                  : static_cast<uint16_t>(b_smcnt + (k - 7u));
+      const int16_t dst_parent =
+          (k == 9u) ? static_cast<int16_t>(extra_base_bone + 1u) : sp.boy_parent;
+
+      const size_t g_bo = g_barr + static_cast<size_t>(sp.girl_bone_idx) * 0x40u;
+      const size_t dst_bo = new_barr + static_cast<size_t>(dst_bone) * 0x40u;
+      std::memcpy(base_bfres.data() + dst_bo, girl_bfres.data() + g_bo, 0x40u);
+      wr_bes32(base_bfres.data() + dst_bo + 0x00u,
+               static_cast<int32_t>(static_cast<int64_t>(new_name_offs[k]) -
+                                    static_cast<int64_t>(dst_bo)));
+      wr_be16(base_bfres.data() + dst_bo + 0x04u, dst_bone);
+      wr_be16(base_bfres.data() + dst_bo + 0x06u,
+              static_cast<uint16_t>(dst_parent));
+      wr_be16(base_bfres.data() + dst_bo + 0x08u, dst_sm);
+      wr_be16(base_bfres.data() + dst_bo + 0x0Au, 0xFFFFu);
+      wr_be16(base_bfres.data() + dst_bo + 0x0Cu, 0xFFFFu);
+
+      wr_be16(base_bfres.data() + new_marr + static_cast<size_t>(dst_sm) * 2u,
+              dst_bone);
+      std::memcpy(base_bfres.data() + new_iarr + static_cast<size_t>(dst_sm) * 48u,
+                  girl_bfres.data() + g_iarr +
+                      static_cast<size_t>(sp.girl_smooth_idx) * 48u,
+                  48u);
+      out_smooth_remap[sp.girl_smooth_idx] = static_cast<uint8_t>(dst_sm);
+    }
+
+    std::vector<BfresDictEntry> bone_entries;
+    bone_entries.reserve(new_bcnt);
+    for (uint16_t bi = 0u; bi < new_bcnt; ++bi) {
+      const size_t bo = new_barr + static_cast<size_t>(bi) * 0x40u;
+      bone_entries.push_back({rd_bfres_str(base_bfres, bo), bo});
+    }
+    const size_t new_bdict = build_bfres_resdic(base_bfres, bone_entries);
+    wr_be16(base_bfres.data() + b_skl + 0x08u, new_bcnt);
+    wr_be16(base_bfres.data() + b_skl + 0x0Au, new_smcnt);
+    wr_bes32(base_bfres.data() + b_skl + 0x10u,
+             static_cast<int32_t>(static_cast<int64_t>(new_bdict) -
+                                  static_cast<int64_t>(b_skl + 0x10u)));
+    wr_bes32(base_bfres.data() + b_skl + 0x14u,
+             static_cast<int32_t>(static_cast<int64_t>(new_barr) -
+                                  static_cast<int64_t>(b_skl + 0x14u)));
+    wr_bes32(base_bfres.data() + b_skl + 0x18u,
+             static_cast<int32_t>(static_cast<int64_t>(new_marr) -
+                                  static_cast<int64_t>(b_skl + 0x18u)));
+    wr_bes32(base_bfres.data() + b_skl + 0x1Cu,
+             static_cast<int32_t>(static_cast<int64_t>(new_iarr) -
+                                  static_cast<int64_t>(b_skl + 0x1Cu)));
+    return true;
+  }
+
+  return false;
+}
+
+// Upgrades Rival00's 7-buffer rigid hair__M_TeamColor FVTX to an 8-buffer
+// smooth-skinned FVTX (matching body__M_TeamColor's attribute/buffer layout)
+// so GirlNative tentacles bend smoothly on Octoling.
+bool upgrade_rival_hair_fvtx_to_8buf_skin3(
+    std::vector<uint8_t> &bfres, TeamColorShapeData &hair_meta,
+    const TeamColorShapeData &body_8buf_meta) {
+  if (body_8buf_meta.buf_count != 8u || body_8buf_meta.fvtx_off == 0u ||
+      hair_meta.fvtx_off == 0u)
+    return false;
+  const size_t src_vo = body_8buf_meta.fvtx_off;
+  const size_t dst_vo = hair_meta.fvtx_off;
+  const uint8_t attr_cnt = bfres[src_vo + 0x04u];
+  const uint8_t buf_cnt = bfres[src_vo + 0x05u];
+  if (attr_cnt != 8u || buf_cnt != 8u)
+    return false;
+
+  const size_t src_attr_arr =
+      src_vo + 0x10u + static_cast<size_t>(rd_bes32(bfres.data() + src_vo + 0x10u));
+  const size_t src_buf_arr =
+      src_vo + 0x18u + static_cast<size_t>(rd_bes32(bfres.data() + src_vo + 0x18u));
+
+  const size_t new_attr_arr = align_up(bfres.size(), 4u);
+  bfres.resize(new_attr_arr + static_cast<size_t>(attr_cnt) * 0x0Cu, 0u);
+  std::memcpy(bfres.data() + new_attr_arr, bfres.data() + src_attr_arr,
+              static_cast<size_t>(attr_cnt) * 0x0Cu);
+  const int64_t attr_delta =
+      static_cast<int64_t>(src_attr_arr) - static_cast<int64_t>(new_attr_arr);
+  std::vector<BfresDictEntry> attr_entries;
+  attr_entries.reserve(attr_cnt);
+  for (uint8_t ai = 0u; ai < attr_cnt; ++ai) {
+    const size_t ao = new_attr_arr + static_cast<size_t>(ai) * 0x0Cu;
+    const int32_t nr = rd_bes32(bfres.data() + ao);
+    if (nr != 0)
+      wr_bes32(bfres.data() + ao,
+               static_cast<int32_t>(static_cast<int64_t>(nr) + attr_delta));
+    attr_entries.push_back({rd_bfres_str(bfres, ao), ao});
+  }
+  const size_t new_attr_dict = build_bfres_resdic(bfres, attr_entries);
+
+  const size_t new_buf_arr = align_up(bfres.size(), 4u);
+  bfres.resize(new_buf_arr + static_cast<size_t>(buf_cnt) * 0x18u, 0u);
+  std::memcpy(bfres.data() + new_buf_arr, bfres.data() + src_buf_arr,
+              static_cast<size_t>(buf_cnt) * 0x18u);
+  const int64_t buf_delta =
+      static_cast<int64_t>(src_buf_arr) - static_cast<int64_t>(new_buf_arr);
+  for (uint8_t bi = 0u; bi < buf_cnt; ++bi) {
+    const size_t bo = new_buf_arr + static_cast<size_t>(bi) * 0x18u;
+    const int32_t dr = rd_bes32(bfres.data() + bo + 20u);
+    if (dr != 0)
+      wr_bes32(bfres.data() + bo + 20u,
+               static_cast<int32_t>(static_cast<int64_t>(dr) + buf_delta));
+  }
+
+  bfres[dst_vo + 0x04u] = attr_cnt;
+  bfres[dst_vo + 0x05u] = buf_cnt;
+  wr_bes32(bfres.data() + dst_vo + 0x10u,
+           static_cast<int32_t>(static_cast<int64_t>(new_attr_arr) -
+                                static_cast<int64_t>(dst_vo + 0x10u)));
+  wr_bes32(bfres.data() + dst_vo + 0x14u,
+           static_cast<int32_t>(static_cast<int64_t>(new_attr_dict) -
+                                static_cast<int64_t>(dst_vo + 0x14u)));
+  wr_bes32(bfres.data() + dst_vo + 0x18u,
+           static_cast<int32_t>(static_cast<int64_t>(new_buf_arr) -
+                                static_cast<int64_t>(dst_vo + 0x18u)));
+
+  bfres[hair_meta.fshp_off + 0x16u] = 3u;
+  hair_meta.buf_count = 8u;
+  hair_meta.vtx_skin_count = 3u;
+  hair_meta.has_w0 = true;
+  hair_meta.w0_buf_idx = body_8buf_meta.w0_buf_idx;
+  hair_meta.i0_buf_idx = body_8buf_meta.i0_buf_idx;
+  hair_meta.u0_buf_idx = body_8buf_meta.u0_buf_idx;
+  hair_meta.u1_buf_idx = body_8buf_meta.u1_buf_idx;
+  hair_meta.u2_buf_idx = body_8buf_meta.u2_buf_idx;
+  return true;
+}
+
+void patch_fshp_skin_bone_indices(std::vector<uint8_t> &bfres, size_t fshp_off,
+                                  const std::vector<uint16_t> &bones) {
+  if (fshp_off == 0u || fshp_off + 0x30u > bfres.size() || bones.empty())
+    return;
+  const size_t new_arr = align_up(bfres.size(), 4u);
+  bfres.resize(new_arr + bones.size() * 2u, 0u);
+  for (size_t i = 0u; i < bones.size(); ++i)
+    wr_be16(bfres.data() + new_arr + i * 2u, bones[i]);
+  wr_be16(bfres.data() + fshp_off + 0x14u,
+          static_cast<uint16_t>(bones.size()));
+  wr_bes32(bfres.data() + fshp_off + 0x28u,
+           static_cast<int32_t>(static_cast<int64_t>(new_arr) -
+                                static_cast<int64_t>(fshp_off + 0x28u)));
+}
+
 } // namespace
 
 bool decompress_yaz0(const uint8_t *src, size_t len,
@@ -2246,6 +2954,25 @@ bool validate_custom_player_szs_bytes(const std::vector<uint8_t> &szs_bytes,
           *out_err = "FMAT opt_dict lookup failed for " + me.name;
         return false;
       }
+      if (ftex_grp != 0u) {
+        const uint8_t tcnt = bfres[me.data_off + 0x11u];
+        const int32_t trel = rd_bes32(bfres.data() + me.data_off + 0x28u);
+        if (trel != 0) {
+          const size_t tarr = static_cast<size_t>(
+              static_cast<int64_t>(me.data_off + 0x28u) + trel);
+          for (uint8_t ti = 0u;
+               ti < tcnt && tarr + (static_cast<size_t>(ti) + 1u) * 8u <= bfres.size();
+               ++ti) {
+            const std::string tnm =
+                rd_bfres_str(bfres, tarr + static_cast<size_t>(ti) * 8u);
+            if (tnm.empty() || !lookup_bfres_resdic(bfres, ftex_grp, tnm)) {
+              if (out_err)
+                *out_err = "FMAT TexRef missing FTEX " + tnm + " in " + me.name;
+              return false;
+            }
+          }
+        }
+      }
     }
   }
 
@@ -2415,6 +3142,7 @@ BfresBuildReport build_custom_player_szs(const std::string &player_pack_path,
   std::vector<TeamColorVertex> hair_verts;
   std::array<std::vector<uint16_t>, 3> hair_lods{};
   std::vector<uint8_t> src_bfres;
+  const bool live_girl_skin = plan_uses_live_girl_hair(plan);
   bool rebind_head = true;
 
   if (plan.hairstyle.source == HairSourceKind::ExternalObj) {
@@ -2443,7 +3171,10 @@ BfresBuildReport build_custom_player_szs(const std::string &player_pack_path,
       src_all_hair = true;
       rebind_head = true;
     } else {
-      rebind_head = (plan.body_model != BodyModelId::Girl);
+      // GirlNative unsculpted tentacles (Classic Tentacles) remain live
+      // skinned across Girl, Boy, AND Octoling; Girl body keeps GirlNative
+      // bones natively even for sculpted presets.
+      rebind_head = (plan.body_model != BodyModelId::Girl) && !live_girl_skin;
     }
 
     TeamColorShapeData src_hair_shape{};
@@ -2489,6 +3220,25 @@ BfresBuildReport build_custom_player_szs(const std::string &player_pack_path,
   rep.cross_body_head_rebind = rebind_head;
   rep.hair_vtx_count = static_cast<uint32_t>(hair_verts.size());
 
+  if (plan.body_model == BodyModelId::Octoling) {
+    const std::vector<uint8_t> *p00_ptr = nullptr;
+    std::vector<SarcEntryOwned> p00_sarc_tmp;
+    std::vector<uint8_t> p00_bfres_tmp;
+    if (plan.hairstyle.source == HairSourceKind::GirlNative && !src_bfres.empty()) {
+      p00_ptr = &src_bfres;
+    } else {
+      if (!load_archive_bfres("Model/Player00.szs", p00_sarc_tmp, p00_bfres_tmp)) {
+        rep.message = "Missing Model/Player00.szs for Octoling shader upgrade";
+        return rep;
+      }
+      p00_ptr = &p00_bfres_tmp;
+    }
+    if (!upgrade_rival_materials_to_player00_uber(base_bfres, *p00_ptr)) {
+      rep.message = "Failed upgrading Rival00 shaders/FMATs to Player00";
+      return rep;
+    }
+  }
+
   uint16_t hair_mat_idx = 0u;
   const bool has_cross_body_material = !src_bfres.empty();
   if (has_cross_body_material) {
@@ -2498,35 +3248,51 @@ BfresBuildReport build_custom_player_szs(const std::string &player_pack_path,
     }
   }
 
-  if (plan.body_model == BodyModelId::Octoling) {
-    // Rival00 already has separate body__M_TeamColor & hair__M_TeamColor —
-    // replace hair__M_TeamColor cleanly!
-    TeamColorShapeData rival_hair_meta{};
-    if (!extract_teamcolor_shape(base_bfres, "hair__M_TeamColor", true,
-                                 rival_hair_meta)) {
-      rep.message = "Missing Rival00 hair__M_TeamColor";
+  std::array<uint8_t, 64> smooth_remap{};
+  for (size_t i = 0; i < smooth_remap.size(); ++i)
+    smooth_remap[i] = static_cast<uint8_t>(i);
+  if (live_girl_skin && plan.body_model != BodyModelId::Girl &&
+      !src_bfres.empty()) {
+    if (!upgrade_fskl_for_girl_hair(base_bfres, src_bfres, plan.body_model,
+                                    smooth_remap)) {
+      rep.message = "Failed upgrading FSKL for live classic tentacles";
       return rep;
     }
-    // Rival00 hair uses 1-byte rigid skinning at buffer 3 (no _w0) in
-    // head-local space; subtract kHeadBindY and preserve Rival00's head rigid
-    // index (45).
-    const uint8_t head_rigid_idx =
-        rival_hair_meta.verts.empty() ? 45u : rival_hair_meta.verts[0].i0[0];
     for (auto &hv : hair_verts) {
-      hv.y -= kHeadBindY;
-      hv.i0[0] = head_rigid_idx;
+      for (uint8_t &idx : hv.i0) {
+        if (idx < smooth_remap.size())
+          idx = smooth_remap[idx];
+      }
+    }
+  }
+
+  if (plan.body_model == BodyModelId::Octoling) {
+    // Rival00 already has separate body__M_TeamColor & hair__M_TeamColor.
+    // Always upgrade hair__M_TeamColor to 8-buffer vtxSkinCount=3 to match
+    // Player00's Gambit_UBER.bfsha!
+    TeamColorShapeData rival_hair_meta{};
+    TeamColorShapeData rival_body_meta{};
+    if (!extract_teamcolor_shape(base_bfres, "hair__M_TeamColor", true,
+                                 rival_hair_meta) ||
+        !extract_teamcolor_shape(base_bfres, "body__M_TeamColor", false,
+                                 rival_body_meta) ||
+        !upgrade_rival_hair_fvtx_to_8buf_skin3(base_bfres, rival_hair_meta,
+                                               rival_body_meta)) {
+      rep.message = "Failed upgrading Rival00 hair__M_TeamColor to 8-buf skinning";
+      return rep;
+    }
+    if (live_girl_skin) {
+      patch_fshp_skin_bone_indices(
+          base_bfres, rival_hair_meta.fshp_off,
+          {21u, 22u, 23u, 24u, 25u, 26u, 27u, 28u, 29u, 40u, 41u});
     }
     if (has_cross_body_material) {
       wr_be16(base_bfres.data() + rival_hair_meta.fshp_off + 0x0Eu,
               hair_mat_idx);
     }
     if (!append_fmdl_teamcolor_buffers(base_bfres, rival_hair_meta, hair_verts,
-                                       hair_lods, false)) {
+                                       hair_lods, true)) {
       rep.message = "Failed writing Rival00 custom hair buffers";
-      return rep;
-    }
-    if (!fix_rival_eye_and_eyelid_materials(base_bfres)) {
-      rep.message = "Failed patching Rival00 M_Eye/M_Eyelid materials";
       return rep;
     }
     rep.body_vtx_count = 1379u;
@@ -2575,6 +3341,11 @@ BfresBuildReport build_custom_player_szs(const std::string &player_pack_path,
                                          hair_meta)) {
         rep.message = "Failed creating separate hair__M_TeamColor FSHP/FVTX";
         return rep;
+      }
+      if (live_girl_skin && plan.body_model == BodyModelId::Boy) {
+        patch_fshp_skin_bone_indices(
+            base_bfres, hair_meta.fshp_off,
+            {21u, 22u, 23u, 24u, 25u, 26u, 27u, 28u, 64u, 65u, 66u});
       }
       if (!append_fmdl_teamcolor_buffers(base_bfres, base_shape, body_verts,
                                          body_lods, true)) {
@@ -2664,6 +3435,289 @@ BfresBuildReport build_custom_player_szs(const std::string &player_pack_path,
   rep.message = "Built " + plan.custom_archive_name + ".szs (" +
                 std::to_string(szs_bytes.size() / 1024u) + " KB)";
   return rep;
+}
+
+bool build_hybrid_anim_szs(const std::string &player_pack_path,
+                           const std::string &overlay_model_dir,
+                           const std::string &anim_archive_name,
+                           bool base_is_boy_run, bool splice_girl_hair_bones,
+                           std::string *out_szs_path, std::string *out_err) {
+  auto fail = [&](const std::string &msg) -> bool {
+    if (out_err)
+      *out_err = msg;
+    return false;
+  };
+  if (anim_archive_name.empty())
+    return fail("Empty hybrid anim archive name");
+
+  std::vector<uint8_t> pack_bytes;
+  if (!read_file_bytes(player_pack_path, pack_bytes))
+    return fail("Missing Player.pack at " + player_pack_path);
+  std::vector<SarcEntryOwned> pack_entries;
+  if (!parse_sarc_owned(pack_bytes.data(), pack_bytes.size(), pack_entries))
+    return fail("Failed parsing Player.pack SARC");
+
+  auto load_anim = [&](const std::string &key, std::vector<SarcEntryOwned> &sarc,
+                       std::vector<uint8_t> &bfres) -> bool {
+    for (const auto &e : pack_entries) {
+      if (e.name != key)
+        continue;
+      std::vector<uint8_t> raw;
+      if (!decompress_yaz0(e.data.data(), e.data.size(), raw) ||
+          !parse_sarc_owned(raw.data(), raw.size(), sarc))
+        return false;
+      for (const auto &se : sarc) {
+        if (se.name == "Output.bfres") {
+          bfres = se.data;
+          return bfres.size() >= 0x40u && std::memcmp(bfres.data(), "FRES", 4) == 0;
+        }
+      }
+    }
+    return false;
+  };
+
+  const std::string base_key =
+      base_is_boy_run ? "Model/Player01_anim.szs" : "Model/Player00_anim.szs";
+  const std::string hair_key =
+      splice_girl_hair_bones ? "Model/Player00_anim.szs" : "Model/Player01_anim.szs";
+
+  std::vector<SarcEntryOwned> base_sarc, hair_sarc;
+  std::vector<uint8_t> base_bfres, hair_bfres;
+  if (!load_anim(base_key, base_sarc, base_bfres))
+    return fail("Failed loading " + base_key);
+  if (!load_anim(hair_key, hair_sarc, hair_bfres))
+    return fail("Failed loading " + hair_key);
+
+  const int32_t base_fska_rel = rd_bes32(base_bfres.data() + 0x28u);
+  const int32_t hair_fska_rel = rd_bes32(hair_bfres.data() + 0x28u);
+  if (!base_fska_rel || !hair_fska_rel)
+    return fail("Missing FSKA section");
+
+  const auto base_clips =
+      parse_bfres_dict(base_bfres, 0x28u + static_cast<size_t>(base_fska_rel));
+  std::unordered_map<std::string, size_t> hair_clip_map;
+  for (const auto &he :
+       parse_bfres_dict(hair_bfres, 0x28u + static_cast<size_t>(hair_fska_rel))) {
+    hair_clip_map[he.name] = he.data_off;
+  }
+
+  auto is_strict_hair_bone = [](const std::string &bn) {
+    return bn.rfind("Hair", 0) == 0 || bn.rfind("nape", 0) == 0;
+  };
+
+  auto curve_array_sizes = [](uint16_t flags, uint16_t num_key,
+                              size_t &frame_bytes, size_t &key_bytes) {
+    static constexpr size_t kFrameSz[4] = {4u, 2u, 1u, 1u};
+    static constexpr size_t kKeySz[4] = {4u, 2u, 1u, 1u};
+    const uint32_t ft = flags & 3u;
+    const uint32_t kt = (flags >> 2u) & 3u;
+    const uint32_t ct = (flags >> 4u) & 7u;
+    const size_t vals_per_key = (ct == 0u) ? 4u : ((ct == 1u) ? 2u : 1u);
+    frame_bytes = static_cast<size_t>(num_key) * kFrameSz[ft];
+    key_bytes = static_cast<size_t>(num_key) * vals_per_key * kKeySz[kt];
+  };
+
+  for (const auto &bc : base_clips) {
+    const auto hit = hair_clip_map.find(bc.name);
+    if (hit == hair_clip_map.end())
+      continue;
+    const size_t dst_ao = bc.data_off;
+    const size_t src_ao = hit->second;
+    if (dst_ao + 0x2Cu > base_bfres.size() || src_ao + 0x2Cu > hair_bfres.size())
+      continue;
+
+    const int32_t dst_frames = rd_bes32(base_bfres.data() + dst_ao + 0x10u);
+    const int32_t src_frames = rd_bes32(hair_bfres.data() + src_ao + 0x10u);
+    const uint16_t dst_bacnt = rd_be16(base_bfres.data() + dst_ao + 0x14u);
+    const size_t dst_ba_arr =
+        dst_ao + 0x20u +
+        static_cast<size_t>(rd_bes32(base_bfres.data() + dst_ao + 0x20u));
+
+    const uint16_t src_bacnt = rd_be16(hair_bfres.data() + src_ao + 0x14u);
+    const size_t src_ba_arr =
+        src_ao + 0x20u +
+        static_cast<size_t>(rd_bes32(hair_bfres.data() + src_ao + 0x20u));
+
+    if (dst_ba_arr + static_cast<size_t>(dst_bacnt) * 0x18u > base_bfres.size() ||
+        src_ba_arr + static_cast<size_t>(src_bacnt) * 0x18u > hair_bfres.size())
+      continue;
+
+    struct StagedBoneAnim {
+      std::array<uint8_t, 0x18u> hdr{};
+      size_t name_off = 0u;
+      size_t curve_off = 0u;
+      size_t bv_off = 0u;
+    };
+    std::vector<StagedBoneAnim> staged;
+    staged.reserve(dst_bacnt + 12u);
+
+    // Keep all non-hair BoneAnims from base clip (preserving original curves/bv)
+    for (uint16_t i = 0u; i < dst_bacnt; ++i) {
+      const size_t bo = dst_ba_arr + static_cast<size_t>(i) * 0x18u;
+      const std::string bn = rd_bfres_str(base_bfres, bo + 4u);
+      if (is_strict_hair_bone(bn))
+        continue;
+      StagedBoneAnim sb{};
+      std::memcpy(sb.hdr.data(), base_bfres.data() + bo, 0x18u);
+      const int32_t nr = rd_bes32(base_bfres.data() + bo + 4u);
+      const int32_t cr = rd_bes32(base_bfres.data() + bo + 0x10u);
+      const int32_t br = rd_bes32(base_bfres.data() + bo + 0x14u);
+      sb.name_off = nr ? static_cast<size_t>(static_cast<int64_t>(bo + 4u) + nr) : 0u;
+      sb.curve_off = cr ? static_cast<size_t>(static_cast<int64_t>(bo + 0x10u) + cr) : 0u;
+      sb.bv_off = br ? static_cast<size_t>(static_cast<int64_t>(bo + 0x14u) + br) : 0u;
+      staged.push_back(sb);
+    }
+
+    // Clone all Hair*/nape* BoneAnims + curves + baseValues from hair_bfres
+    for (uint16_t i = 0u; i < src_bacnt; ++i) {
+      const size_t src_bo = src_ba_arr + static_cast<size_t>(i) * 0x18u;
+      const std::string bn = rd_bfres_str(hair_bfres, src_bo + 4u);
+      if (!is_strict_hair_bone(bn))
+        continue;
+
+      StagedBoneAnim sb{};
+      std::memcpy(sb.hdr.data(), hair_bfres.data() + src_bo, 0x18u);
+      sb.name_off = append_bfres_string(base_bfres, bn);
+
+      const int32_t src_bv_rel = rd_bes32(hair_bfres.data() + src_bo + 0x14u);
+      if (src_bv_rel != 0) {
+        const size_t src_bv =
+            static_cast<size_t>(static_cast<int64_t>(src_bo + 0x14u) + src_bv_rel);
+        const size_t copy_sz = std::min<size_t>(40u, hair_bfres.size() - src_bv);
+        sb.bv_off = align_up(base_bfres.size(), 4u);
+        base_bfres.resize(sb.bv_off + 40u, 0u);
+        std::memcpy(base_bfres.data() + sb.bv_off, hair_bfres.data() + src_bv,
+                    copy_sz);
+      }
+
+      const uint8_t nc = hair_bfres[src_bo + 10u];
+      const int32_t src_cr = rd_bes32(hair_bfres.data() + src_bo + 0x10u);
+      if (src_frames != dst_frames) {
+        sb.hdr[10] = 0u;
+        wr_be32(sb.hdr.data(), rd_be32(sb.hdr.data()) & ~0x0000FF00u);
+        sb.curve_off = 0u;
+      } else if (nc > 0u && src_cr != 0) {
+        const size_t src_curves =
+            static_cast<size_t>(static_cast<int64_t>(src_bo + 0x10u) + src_cr);
+        if (src_curves + static_cast<size_t>(nc) * 0x24u <= hair_bfres.size()) {
+          sb.curve_off = align_up(base_bfres.size(), 4u);
+          base_bfres.resize(sb.curve_off + static_cast<size_t>(nc) * 0x24u, 0u);
+          std::memcpy(base_bfres.data() + sb.curve_off,
+                      hair_bfres.data() + src_curves,
+                      static_cast<size_t>(nc) * 0x24u);
+          for (uint8_t ci = 0u; ci < nc; ++ci) {
+            const size_t src_c = src_curves + static_cast<size_t>(ci) * 0x24u;
+            const size_t dst_c = sb.curve_off + static_cast<size_t>(ci) * 0x24u;
+            const uint16_t cflags = rd_be16(hair_bfres.data() + src_c + 0u);
+            const uint16_t nk = rd_be16(hair_bfres.data() + src_c + 2u);
+            size_t fbytes = 0u, kbytes = 0u;
+            curve_array_sizes(cflags, nk, fbytes, kbytes);
+
+            const int32_t sfr = rd_bes32(hair_bfres.data() + src_c + 0x1Cu);
+            if (sfr != 0 && fbytes > 0u) {
+              const size_t sfa =
+                  static_cast<size_t>(static_cast<int64_t>(src_c + 0x1Cu) + sfr);
+              if (sfa + fbytes <= hair_bfres.size()) {
+                const size_t dfa = align_up(base_bfres.size(), 4u);
+                base_bfres.resize(dfa + align_up(fbytes, 4u), 0u);
+                std::memcpy(base_bfres.data() + dfa, hair_bfres.data() + sfa, fbytes);
+                wr_bes32(base_bfres.data() + dst_c + 0x1Cu,
+                         static_cast<int32_t>(static_cast<int64_t>(dfa) -
+                                              static_cast<int64_t>(dst_c + 0x1Cu)));
+              }
+            }
+
+            const int32_t skr = rd_bes32(hair_bfres.data() + src_c + 0x20u);
+            if (skr != 0 && kbytes > 0u) {
+              const size_t ska =
+                  static_cast<size_t>(static_cast<int64_t>(src_c + 0x20u) + skr);
+              if (ska + kbytes <= hair_bfres.size()) {
+                const size_t dka = align_up(base_bfres.size(), 4u);
+                base_bfres.resize(dka + align_up(kbytes, 4u), 0u);
+                std::memcpy(base_bfres.data() + dka, hair_bfres.data() + ska, kbytes);
+                wr_bes32(base_bfres.data() + dst_c + 0x20u,
+                         static_cast<int32_t>(static_cast<int64_t>(dka) -
+                                              static_cast<int64_t>(dst_c + 0x20u)));
+              }
+            }
+          }
+        }
+      }
+      staged.push_back(sb);
+    }
+
+    const uint16_t new_bacnt = static_cast<uint16_t>(staged.size());
+    const size_t new_bind_arr = align_up(base_bfres.size(), 4u);
+    base_bfres.resize(new_bind_arr + static_cast<size_t>(new_bacnt) * 2u, 0xFFu);
+
+    const size_t new_ba_arr = align_up(base_bfres.size(), 4u);
+    base_bfres.resize(new_ba_arr + static_cast<size_t>(new_bacnt) * 0x18u, 0u);
+
+    uint32_t total_curves = 0u;
+    for (uint16_t i = 0u; i < new_bacnt; ++i) {
+      const size_t dst_bo = new_ba_arr + static_cast<size_t>(i) * 0x18u;
+      std::memcpy(base_bfres.data() + dst_bo, staged[i].hdr.data(), 0x18u);
+      base_bfres[dst_bo + 0x0Cu] =
+          static_cast<uint8_t>(std::min<uint32_t>(total_curves, 255u));
+      total_curves += staged[i].hdr[10];
+
+      if (staged[i].name_off != 0u) {
+        wr_bes32(base_bfres.data() + dst_bo + 4u,
+                 static_cast<int32_t>(static_cast<int64_t>(staged[i].name_off) -
+                                      static_cast<int64_t>(dst_bo + 4u)));
+      } else {
+        wr_bes32(base_bfres.data() + dst_bo + 4u, 0);
+      }
+      if (staged[i].curve_off != 0u) {
+        wr_bes32(base_bfres.data() + dst_bo + 0x10u,
+                 static_cast<int32_t>(static_cast<int64_t>(staged[i].curve_off) -
+                                      static_cast<int64_t>(dst_bo + 0x10u)));
+      } else {
+        wr_bes32(base_bfres.data() + dst_bo + 0x10u, 0);
+      }
+      if (staged[i].bv_off != 0u) {
+        wr_bes32(base_bfres.data() + dst_bo + 0x14u,
+                 static_cast<int32_t>(static_cast<int64_t>(staged[i].bv_off) -
+                                      static_cast<int64_t>(dst_bo + 0x14u)));
+      } else {
+        wr_bes32(base_bfres.data() + dst_bo + 0x14u, 0);
+      }
+    }
+
+    const uint32_t new_baked =
+        (dst_frames >= 0 && total_curves > 0u)
+            ? total_curves * (static_cast<uint32_t>(dst_frames) + 6u) * 4u
+            : 0u;
+    wr_be16(base_bfres.data() + dst_ao + 0x14u, new_bacnt);
+    wr_be32(base_bfres.data() + dst_ao + 0x18u, total_curves);
+    wr_be32(base_bfres.data() + dst_ao + 0x1Cu, new_baked);
+    wr_bes32(base_bfres.data() + dst_ao + 0x20u,
+             static_cast<int32_t>(static_cast<int64_t>(new_ba_arr) -
+                                  static_cast<int64_t>(dst_ao + 0x20u)));
+    wr_bes32(base_bfres.data() + dst_ao + 0x28u,
+             static_cast<int32_t>(static_cast<int64_t>(new_bind_arr) -
+                                  static_cast<int64_t>(dst_ao + 0x28u)));
+  }
+
+  wr_be32(base_bfres.data() + 0x10u, static_cast<uint32_t>(base_bfres.size()));
+  for (auto &e : base_sarc) {
+    if (e.name == "Output.bfres") {
+      e.data = std::move(base_bfres);
+      break;
+    }
+  }
+  const std::vector<uint8_t> packed = build_sarc_be(base_sarc);
+  const std::vector<uint8_t> szs_bytes =
+      compress_yaz0_fast(packed.data(), packed.size());
+
+  const std::filesystem::path out_path =
+      std::filesystem::path(overlay_model_dir) / (anim_archive_name + ".szs");
+  if (!atomic_write_bytes(out_path.string(), szs_bytes))
+    return fail("Failed writing " + out_path.string());
+
+  if (out_szs_path)
+    *out_szs_path = out_path.string();
+  return true;
 }
 
 } // namespace char_customizer

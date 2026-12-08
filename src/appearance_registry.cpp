@@ -31,7 +31,7 @@ uint32_t fnv1a_step(uint32_t h, const void *data, size_t len) {
 
 uint32_t compute_plan_hash(const LocalRenderPlan &plan) {
   uint32_t h = 2166136261u;
-  static constexpr char kPlanVersion[] = "v6";
+  static constexpr char kPlanVersion[] = "v9";
   h = fnv1a_step(h, kPlanVersion, sizeof(kPlanVersion) - 1u);
   const uint32_t body = static_cast<uint32_t>(plan.body_model);
   const uint8_t hide = plan.preserve_helmet_hide_hair ? 1u : 0u;
@@ -770,11 +770,13 @@ void AppearanceRegistry::reset_to_vanilla(uint32_t vanilla_model,
                                        static_cast<int32_t>(vanilla_eye));
   cfg_.body_model =
       (safe.model_type == 1u) ? BodyModelId::Boy : BodyModelId::Girl;
+  cfg_.run_style = RunStyleId::MatchBody;
   cfg_.hairstyle_id =
       (safe.model_type == 1u) ? "s1_boy_topknot" : "s1_girl_classic";
   cfg_.skin_tone_id = "skin_vanilla_" + std::to_string(safe.skin_color);
   cfg_.eye_color_id = "eye_vanilla_" + std::to_string(safe.eye_color);
   cfg_.favorite_ink_colors.clear();
+  cfg_.hide_headgear = false;
 }
 
 bool AppearanceRegistry::save_config() const {
@@ -798,7 +800,9 @@ bool AppearanceRegistry::save_config() const {
         << "\n";
     out << "preserve_helmet_hide_hair="
         << (cfg.preserve_helmet_hide_hair ? 1 : 0) << "\n";
+    out << "hide_headgear=" << (cfg.hide_headgear ? 1 : 0) << "\n";
     out << "body_model=" << static_cast<uint32_t>(cfg.body_model) << "\n";
+    out << "run_style=" << static_cast<uint32_t>(cfg.run_style) << "\n";
     out << "hairstyle_id=" << sanitize_ini_str(cfg.hairstyle_id) << "\n";
     out << "skin_tone_id=" << sanitize_ini_str(cfg.skin_tone_id) << "\n";
     out << "eye_color_id=" << sanitize_ini_str(cfg.eye_color_id) << "\n";
@@ -847,6 +851,8 @@ bool AppearanceRegistry::load_config() {
       loaded.vanilla_appearance_mode = (v == "1" || v == "true");
     else if (k == "preserve_helmet_hide_hair")
       loaded.preserve_helmet_hide_hair = (v == "1" || v == "true");
+    else if (k == "hide_headgear")
+      loaded.hide_headgear = (v == "1" || v == "true");
     else if (k == "body_model") {
       const int b = std::atoi(v.c_str());
       if (b == 1)
@@ -855,6 +861,14 @@ bool AppearanceRegistry::load_config() {
         loaded.body_model = BodyModelId::Octoling;
       else
         loaded.body_model = BodyModelId::Girl;
+    } else if (k == "run_style") {
+      const int rs = std::atoi(v.c_str());
+      if (rs == 1)
+        loaded.run_style = RunStyleId::Girl;
+      else if (rs == 2)
+        loaded.run_style = RunStyleId::Boy;
+      else
+        loaded.run_style = RunStyleId::MatchBody;
     } else if (k == "hairstyle_id" && !v.empty())
       loaded.hairstyle_id = v;
     else if (k == "skin_tone_id" && !v.empty())
@@ -984,6 +998,8 @@ ResolvedAppearance AppearanceRegistry::resolve(
   }
 
   res.local.body_model = (body_u32 <= 2u) ? cfg.body_model : BodyModelId::Girl;
+  const uint32_t run_u32 = static_cast<uint32_t>(cfg.run_style);
+  res.local.run_style = (run_u32 <= 2u) ? cfg.run_style : RunStyleId::MatchBody;
   if (hair)
     res.local.hairstyle = *hair;
   if (skin)
@@ -991,6 +1007,7 @@ ResolvedAppearance AppearanceRegistry::resolve(
   if (eye)
     res.local.eye_color = *eye;
   res.local.preserve_helmet_hide_hair = cfg.preserve_helmet_hide_hair;
+  res.local.custom_anim_name = resolve_plan_anim_name(res.local);
 
   // Exact vanilla choice matching the requested/live slot model with no
   // extended colors and no Octoling needs zero custom BFRES synthesis.

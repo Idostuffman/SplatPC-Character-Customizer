@@ -292,10 +292,10 @@ void test_bfres_integration_if_player_pack_present() {
   };
   const std::vector<Combo> combos = {
       {BodyModelId::Boy, "s1_girl_classic", "skin_vanilla_2", "eye_vanilla_0",
-       "Player01", true},
+       "Player01", false},
       {BodyModelId::Boy, "s1_girl_classic", "skin_vanilla_2", "eye_vanilla_0",
        "Player00",
-       true}, // Cross-gender SaveData FMDL match (Girl save -> Boy body)
+       false}, // Cross-gender SaveData FMDL match (Girl save -> Boy body)
       {BodyModelId::Girl, "s1_boy_topknot", "skin_vanilla_3", "eye_ext_teal",
        "Player00", true},
       {BodyModelId::Girl, "s1_boy_topknot", "skin_vanilla_3", "eye_ext_teal",
@@ -307,6 +307,8 @@ void test_bfres_integration_if_player_pack_present() {
        "Player01", false},
       {BodyModelId::Girl, "s1_octo_curls", "skin_vanilla_0", "eye_ext_crimson",
        "Player00", true},
+      {BodyModelId::Octoling, "s1_girl_classic", "skin_vanilla_2",
+       "eye_vanilla_0", "Player00", false},
       {BodyModelId::Octoling, "s2_spiky", "skin_vanilla_4", "eye_vanilla_6",
        "Player00", true},
       {BodyModelId::Octoling, "s2_short_bob", "skin_vanilla_3", "eye_vanilla_4",
@@ -494,8 +496,55 @@ void test_bfres_integration_if_player_pack_present() {
       }
 
       if (c.body == BodyModelId::Octoling) {
+        const size_t skl_off =
+            moff + 0x0Cu +
+            static_cast<size_t>(rd_s32_be(bfres->data() + moff + 0x0Cu));
+        const uint16_t skl_smooth_cnt =
+            rd_u16_be(bfres->data() + skl_off + 0x0Au);
+
+        auto has_ftex_name = [&](const std::string &nm) {
+          for (const auto &te : ftexs) {
+            if (te.name == nm)
+              return true;
+          }
+          return false;
+        };
+        EXPECT_TRUE(has_ftex_name("M_Body_MltA"));
+        EXPECT_TRUE(has_ftex_name("M_Eyelid_MltA"));
+
+        // EXT Gambit_UBER.bfsha replaced with Player00's 142080B, 42-program archive
+        const int32_t ext_rel = rd_s32_be(bfres->data() + 0x4Cu);
+        EXPECT_TRUE(ext_rel != 0);
+        const auto exts =
+            parse_dict(*bfres, 0x4Cu + static_cast<size_t>(ext_rel));
+        bool checked_bfsha = false;
+        for (const auto &ee : exts) {
+          if (ee.name == "Gambit_UBER.bfsha") {
+            checked_bfsha = true;
+            const size_t sha_off =
+                ee.data_off +
+                static_cast<size_t>(rd_s32_be(bfres->data() + ee.data_off));
+            const uint32_t sha_sz =
+                rd_u32_be(bfres->data() + ee.data_off + 4u);
+            EXPECT_EQ(sha_sz, uint32_t(142080));
+            EXPECT_EQ(sha_off & 0xFFFu, size_t(0));
+            const size_t mdl_dict =
+                sha_off + 0x2Cu +
+                static_cast<size_t>(rd_s32_be(bfres->data() + sha_off + 0x2Cu));
+            const auto smdls = parse_dict(*bfres, mdl_dict);
+            EXPECT_EQ(smdls.size(), size_t(1));
+            if (!smdls.empty()) {
+              EXPECT_EQ(smdls[0].name, std::string("gambit_uber"));
+              EXPECT_EQ(rd_u16_be(bfres->data() + smdls[0].data_off + 6u),
+                        uint16_t(42));
+            }
+          }
+        }
+        EXPECT_TRUE(checked_bfsha);
+
         for (const auto &me : fmats) {
-          if (me.name == "M_Eye" || me.name == "M_Eyelid") {
+          if (me.name == "M_Body" || me.name == "M_Eye" ||
+              me.name == "M_Eyelid" || me.name == "M_TeamColor") {
             const size_t mo = me.data_off;
             const size_t rs = static_cast<size_t>(
                 static_cast<int64_t>(mo + 0x20u) +
@@ -507,12 +556,72 @@ void test_bfres_integration_if_player_pack_present() {
                       std::string("gambit_uber"));
             EXPECT_EQ(rd_u16_be(bfres->data() + sa + 0x0Eu), uint16_t(140));
             const uint32_t rs_flags = rd_u32_be(bfres->data() + rs);
-            EXPECT_EQ(rs_flags, me.name == "M_Eye" ? 0x1u : 0x2u);
+            if (me.name == "M_Eye" || me.name == "M_Body" ||
+                me.name == "M_TeamColor") {
+              EXPECT_EQ(rs_flags, 0x1u);
+            } else {
+              EXPECT_EQ(rs_flags, 0x2u);
+            }
+
+            const uint8_t tcnt = (*bfres)[mo + 0x11u];
+            const size_t tarr = static_cast<size_t>(
+                static_cast<int64_t>(mo + 0x28u) +
+                rd_s32_be(bfres->data() + mo + 0x28u));
+            std::vector<std::string> tnames;
+            for (uint8_t ti = 0u; ti < tcnt; ++ti) {
+              const std::string tn =
+                  rd_bfres_str(*bfres, tarr + static_cast<size_t>(ti) * 8u);
+              EXPECT_TRUE(has_ftex_name(tn));
+              tnames.push_back(tn);
+            }
+            auto has_tr = [&](const std::string &nm) {
+              for (const auto &s : tnames) {
+                if (s == nm)
+                  return true;
+              }
+              return false;
+            };
+            if (me.name == "M_Eye") {
+              EXPECT_TRUE(has_tr("M_Eye_Alb") && has_tr("M_Eye_Nrm"));
+            } else if (me.name == "M_Eyelid") {
+              EXPECT_TRUE(has_tr("M_Eyelid_Alb.0") && has_tr("M_Eyelid_MltA"));
+            } else if (me.name == "M_TeamColor") {
+              EXPECT_TRUE(has_tr("M_Stain_2cl"));
+            }
+          }
+        }
+
+        // body__M_Eye (fvtx_idx = 1) must sit behind body__M_Eyelid (1.902)
+        {
+          const size_t evoff = fvtx_arr + 1u * 0x20u;
+          const uint32_t evcnt = rd_u32_be(bfres->data() + evoff + 8u);
+          const size_t ebarr =
+              evoff + 0x18u +
+              static_cast<size_t>(rd_s32_be(bfres->data() + evoff + 0x18u));
+          const uint16_t est0 = rd_u16_be(bfres->data() + ebarr + 12u);
+          const size_t edoff0 =
+              static_cast<size_t>(static_cast<int64_t>(ebarr + 20u) +
+                                  rd_s32_be(bfres->data() + ebarr + 20u));
+          float eye_max_z = -1e9f;
+          for (uint32_t vi = 0; vi < evcnt; ++vi) {
+            eye_max_z = std::max(
+                eye_max_z, rd_f32_be(bfres->data() + edoff0 + vi * est0 + 8u));
+          }
+          EXPECT_TRUE(eye_max_z < 1.899f);
+        }
+
+        // Every Octoling FSHP must use a vtxSkinCount compiled in Player00 BFSHA ({0, 2, 3})
+        for (const auto &se : fshps) {
+          const uint8_t vsc = (*bfres)[se.data_off + 0x16u];
+          EXPECT_TRUE(vsc == 0u || vsc == 2u || vsc == 3u);
+          if (se.name == "body__M_TeamColor") {
+            EXPECT_EQ(vsc, uint8_t(3));
           }
         }
 
         // hair__M_TeamColor uses vtx_idx 4 in Rival00.szs
         const size_t voff = fvtx_arr + 4u * 0x20u;
+        const uint8_t buf_cnt = (*bfres)[voff + 5u];
         const uint32_t vtx_cnt = rd_u32_be(bfres->data() + voff + 8u);
         const size_t barr =
             voff + 0x18u +
@@ -529,32 +638,82 @@ void test_bfres_integration_if_player_pack_present() {
           const float z = rd_f32_be(bfres->data() + doff0 + vi * st0 + 8u);
           min_y = std::min(min_y, y);
           max_y = std::max(max_y, y);
-          if (y >= 0.8f && y <= 2.0f && std::fabs(x) <= 1.2f && z < 0.0f) {
+          if (y >= 10.52f && y <= 11.72f && std::fabs(x) <= 1.2f && z < 0.0f) {
             back_band_min_z = std::min(back_band_min_z, z);
           }
         }
-        // Head-local coordinate space for rigid-skinned Rival00 hair
-        EXPECT_TRUE(min_y > -6.8f && max_y < 9.5f);
-        if (std::string(c.hair) == "s1_octo_curls") {
-          EXPECT_TRUE(min_y > -2.5f && max_y < 6.0f);
+        EXPECT_EQ(buf_cnt, uint8_t(8));
+        EXPECT_TRUE(hair_fshp_off != 0u);
+        if (hair_fshp_off != 0u) {
+          EXPECT_EQ((*bfres)[hair_fshp_off + 0x16u], uint8_t(3));
         }
-        if (std::string(c.hair) == "s1_boy_topknot") {
-          EXPECT_TRUE(max_y < 6.0f);
-          EXPECT_TRUE(back_band_min_z > -2.82f);
+        const size_t attr_arr =
+            voff + 0x10u +
+            static_cast<size_t>(rd_s32_be(bfres->data() + voff + 0x10u));
+        uint8_t i0_buf = 255u;
+        for (uint8_t ai = 0u; ai < (*bfres)[voff + 4u]; ++ai) {
+          const size_t ao = attr_arr + static_cast<size_t>(ai) * 0x0Cu;
+          if (rd_bfres_str(*bfres, ao) == "_i0") {
+            i0_buf = (*bfres)[ao + 4u];
+            break;
+          }
         }
+        EXPECT_TRUE(i0_buf < buf_cnt);
 
-        const size_t bo = barr + 3u * 0x18u; // rigid _i0 buffer
-        const size_t doff =
-            static_cast<size_t>(static_cast<int64_t>(bo + 20u) +
-                                rd_s32_be(bfres->data() + bo + 20u));
-        EXPECT_EQ((*bfres)[doff], uint8_t(45));
-      } else if (std::string(c.hair) == "s1_octo_curls") {
+        if (std::string(c.hair) == "s1_girl_classic") {
+          // Live smooth-skinned GirlNative tentacles in world model space
+          EXPECT_EQ(skl_smooth_cnt, uint16_t(55));
+          if (hair_fshp_off != 0u) {
+            EXPECT_EQ(rd_u16_be(bfres->data() + hair_fshp_off + 0x14u),
+                      uint16_t(11));
+          }
+          EXPECT_TRUE(max_y > 12.0f && max_y < 18.0f);
+          if (i0_buf < buf_cnt) {
+            const size_t ib = barr + static_cast<size_t>(i0_buf) * 0x18u;
+            const uint16_t ist = rd_u16_be(bfres->data() + ib + 12u);
+            const size_t idoff =
+                static_cast<size_t>(static_cast<int64_t>(ib + 20u) +
+                                    rd_s32_be(bfres->data() + ib + 20u));
+            bool found_remapped = false;
+            for (uint32_t vi = 0; vi < vtx_cnt && !found_remapped; ++vi) {
+              for (uint16_t k = 0u; k < std::min<uint16_t>(ist, 3u); ++k) {
+                const uint8_t idx = (*bfres)[idoff + vi * ist + k];
+                if (idx >= 45u && idx <= 54u) {
+                  found_remapped = true;
+                  break;
+                }
+              }
+            }
+            EXPECT_TRUE(found_remapped);
+          }
+        } else {
+          // Canonical model-space coordinates with 8-buffer vtxSkinCount=3 (head idx 20)
+          EXPECT_TRUE(max_y > 12.0f && max_y < 18.0f);
+          if (std::string(c.hair) == "s1_octo_curls") {
+            EXPECT_TRUE(min_y > 7.2f && max_y < 15.8f);
+          }
+          if (std::string(c.hair) == "s1_boy_topknot") {
+            EXPECT_TRUE(max_y < 15.8f);
+            EXPECT_TRUE(back_band_min_z > -2.82f);
+          }
+          if (i0_buf < buf_cnt) {
+            const size_t ib = barr + static_cast<size_t>(i0_buf) * 0x18u;
+            const size_t idoff =
+                static_cast<size_t>(static_cast<int64_t>(ib + 20u) +
+                                    rd_s32_be(bfres->data() + ib + 20u));
+            EXPECT_EQ((*bfres)[idoff], uint8_t(20));
+          }
+        }
+      } else if (std::string(c.hair) == "s1_octo_curls" ||
+                 (c.body == BodyModelId::Boy &&
+                  std::string(c.hair) == "s1_girl_classic")) {
         // Cross-body hair on Girl/Boy lives in cloned hair__M_TeamColor
         EXPECT_TRUE(hair_fshp_off != 0u);
         if (hair_fshp_off != 0u) {
           const uint16_t hvtx_idx =
               rd_u16_be(bfres->data() + hair_fshp_off + 0x12u);
           const size_t voff = fvtx_arr + static_cast<size_t>(hvtx_idx) * 0x20u;
+          const uint8_t buf_cnt = (*bfres)[voff + 5u];
           const uint32_t vtx_cnt = rd_u32_be(bfres->data() + voff + 8u);
           const size_t barr =
               voff + 0x18u +
@@ -571,6 +730,62 @@ void test_bfres_integration_if_player_pack_present() {
           }
           // Smooth-skinned Inkling model-space head height (~9.72 + hair top)
           EXPECT_TRUE(max_y > 12.0f && max_y < 18.0f);
+
+          if (c.body == BodyModelId::Boy &&
+              std::string(c.hair) == "s1_girl_classic") {
+            const size_t skl_off =
+                moff + 0x0Cu +
+                static_cast<size_t>(rd_s32_be(bfres->data() + moff + 0x0Cu));
+            EXPECT_EQ(rd_u16_be(bfres->data() + skl_off + 0x08u), uint16_t(67));
+            EXPECT_EQ(rd_u16_be(bfres->data() + skl_off + 0x0Au), uint16_t(55));
+            const size_t bdict =
+                skl_off + 0x10u +
+                static_cast<size_t>(
+                    rd_s32_be(bfres->data() + skl_off + 0x10u));
+            const auto bones = parse_dict(*bfres, bdict);
+            bool has_hair1_l = false, has_nape2 = false;
+            for (const auto &be : bones) {
+              if (be.name == "Hair1_L")
+                has_hair1_l = true;
+              if (be.name == "nape2")
+                has_nape2 = true;
+            }
+            EXPECT_TRUE(has_hair1_l);
+            EXPECT_TRUE(has_nape2);
+            EXPECT_EQ(rd_u16_be(bfres->data() + hair_fshp_off + 0x14u),
+                      uint16_t(11));
+            const size_t attr_arr =
+                voff + 0x10u +
+                static_cast<size_t>(rd_s32_be(bfres->data() + voff + 0x10u));
+            uint8_t i0_buf = 255u;
+            for (uint8_t ai = 0u; ai < (*bfres)[voff + 4u]; ++ai) {
+              const size_t ao = attr_arr + static_cast<size_t>(ai) * 0x0Cu;
+              if (rd_bfres_str(*bfres, ao) == "_i0") {
+                i0_buf = (*bfres)[ao + 4u];
+                break;
+              }
+            }
+            EXPECT_TRUE(i0_buf < buf_cnt);
+            if (i0_buf < buf_cnt) {
+              const size_t ib = barr + static_cast<size_t>(i0_buf) * 0x18u;
+              const uint16_t ist = rd_u16_be(bfres->data() + ib + 12u);
+              const size_t idoff =
+                  static_cast<size_t>(static_cast<int64_t>(ib + 20u) +
+                                      rd_s32_be(bfres->data() + ib + 20u));
+              bool found_remapped = false;
+              for (uint32_t vi = 0; vi < vtx_cnt && !found_remapped; ++vi) {
+                for (uint16_t k = 0u; k < std::min<uint16_t>(ist, 3u); ++k) {
+                  const uint8_t idx = (*bfres)[idoff + vi * ist + k];
+                  if ((idx >= 21u && idx <= 27u) ||
+                      (idx >= 52u && idx <= 54u)) {
+                    found_remapped = true;
+                    break;
+                  }
+                }
+              }
+              EXPECT_TRUE(found_remapped);
+            }
+          }
         }
       }
     }
@@ -665,6 +880,264 @@ void test_ink_color_favorites() {
   fs::remove_all(tmp_mods, ec);
 }
 
+void test_run_style_and_hybrid_anims() {
+  const fs::path tmp_mods =
+      fs::temp_directory_path() / "splatpc_cust_run_anim_test";
+  std::error_code ec;
+  fs::remove_all(tmp_mods, ec);
+  fs::create_directories(tmp_mods, ec);
+
+  auto &reg = AppearanceRegistry::instance();
+  reg.initialize(tmp_mods.string());
+
+  // RunStyleId INI persistence & reset
+  CustomizerConfig cfg = reg.config();
+  cfg.body_model = BodyModelId::Boy;
+  cfg.hairstyle_id = "s1_girl_classic";
+  cfg.run_style = RunStyleId::Girl;
+  reg.set_config(cfg);
+  EXPECT_TRUE(reg.save_config());
+
+  cfg.run_style = RunStyleId::MatchBody;
+  reg.set_config(cfg);
+  EXPECT_TRUE(reg.load_config());
+  EXPECT_EQ(reg.config().run_style, RunStyleId::Girl);
+
+  // resolve_plan_anim_name across body / hair / run style combinations
+  {
+    LocalRenderPlan p{};
+    p.body_model = BodyModelId::Boy;
+    p.hairstyle.source = HairSourceKind::BoyNative;
+    p.run_style = RunStyleId::MatchBody;
+    EXPECT_EQ(resolve_plan_anim_name(p), std::string("Player01_anim"));
+
+    p.run_style = RunStyleId::Girl;
+    EXPECT_EQ(resolve_plan_anim_name(p), std::string("CustAn_GirlRun_BoyHair"));
+
+    p.hairstyle.source = HairSourceKind::GirlNative;
+    p.run_style = RunStyleId::MatchBody;
+    EXPECT_EQ(resolve_plan_anim_name(p), std::string("CustAn_BoyRun_GirlHair"));
+
+    p.run_style = RunStyleId::Girl;
+    EXPECT_EQ(resolve_plan_anim_name(p), std::string("Player00_anim"));
+
+    p.body_model = BodyModelId::Octoling;
+    p.run_style = RunStyleId::MatchBody;
+    EXPECT_EQ(resolve_plan_anim_name(p), std::string("Player00_anim"));
+
+    p.run_style = RunStyleId::Boy;
+    EXPECT_EQ(resolve_plan_anim_name(p), std::string("CustAn_BoyRun_GirlHair"));
+
+    p.body_model = BodyModelId::Girl;
+    p.hairstyle.source = HairSourceKind::GirlNative;
+    p.hairstyle.sculpt = HairSculptPreset::S2ShortBob;
+    p.run_style = RunStyleId::Boy;
+    EXPECT_EQ(resolve_plan_anim_name(p), std::string("Player01_anim"));
+  }
+
+  reg.reset_to_vanilla();
+  EXPECT_EQ(reg.config().run_style, RunStyleId::MatchBody);
+
+  // If Player.pack is mounted, build and inspect both hybrid FSKA archives
+  const std::vector<fs::path> candidates = {
+      fs::path("c:/Users/sbenj/Desktop/Splatt/Game/content/Pack/Player.pack"),
+      fs::path("../Game/content/Pack/Player.pack"),
+      fs::path("Game/content/Pack/Player.pack"),
+  };
+  fs::path pack_path;
+  for (const auto &c : candidates) {
+    if (fs::exists(c, ec) && fs::is_regular_file(c, ec)) {
+      pack_path = c;
+      break;
+    }
+  }
+  if (!pack_path.empty()) {
+    auto rd_u16_be = [](const uint8_t *p) -> uint16_t {
+      return static_cast<uint16_t>((static_cast<uint16_t>(p[0]) << 8u) |
+                                   static_cast<uint16_t>(p[1]));
+    };
+    auto rd_u32_be = [](const uint8_t *p) -> uint32_t {
+      return (static_cast<uint32_t>(p[0]) << 24u) |
+             (static_cast<uint32_t>(p[1]) << 16u) |
+             (static_cast<uint32_t>(p[2]) << 8u) | static_cast<uint32_t>(p[3]);
+    };
+    auto rd_s32_be = [&](const uint8_t *p) -> int32_t {
+      return static_cast<int32_t>(rd_u32_be(p));
+    };
+    auto rd_bfres_str = [&](const std::vector<uint8_t> &buf,
+                            size_t ptr_off) -> std::string {
+      const int32_t rel = rd_s32_be(buf.data() + ptr_off);
+      if (rel == 0)
+        return {};
+      const size_t soff =
+          static_cast<size_t>(static_cast<int64_t>(ptr_off) + rel);
+      std::string s;
+      for (size_t i = soff; i < buf.size() && buf[i] != 0u; ++i)
+        s.push_back(static_cast<char>(buf[i]));
+      return s;
+    };
+    struct DictEntry {
+      std::string name;
+      size_t data_off = 0u;
+    };
+    auto parse_dict = [&](const std::vector<uint8_t> &buf,
+                          size_t grp_off) -> std::vector<DictEntry> {
+      std::vector<DictEntry> out;
+      const uint32_t cnt = rd_u32_be(buf.data() + grp_off + 4u);
+      for (uint32_t i = 1u; i <= cnt; ++i) {
+        const size_t eoff = grp_off + 8u + static_cast<size_t>(i) * 16u;
+        const int32_t drel = rd_s32_be(buf.data() + eoff + 12u);
+        DictEntry e{};
+        e.name = rd_bfres_str(buf, eoff + 8u);
+        e.data_off =
+            drel != 0
+                ? static_cast<size_t>(static_cast<int64_t>(eoff + 12u) + drel)
+                : 0u;
+        out.push_back(std::move(e));
+      }
+      return out;
+    };
+
+    const fs::path anim_out = tmp_mods / "anim_out";
+    fs::create_directories(anim_out, ec);
+
+    struct HybridSpec {
+      const char *name;
+      bool base_is_boy;
+      bool hair_is_boy;
+    };
+    for (const HybridSpec &hs :
+         {HybridSpec{"CustAn_BoyRun_GirlHair", true, true},
+          HybridSpec{"CustAn_GirlRun_BoyHair", false, false}}) {
+      std::string out_szs, err;
+      const bool built = build_hybrid_anim_szs(
+          pack_path.string(), anim_out.string(), hs.name, hs.base_is_boy,
+          hs.hair_is_boy, &out_szs, &err);
+      EXPECT_TRUE(built);
+      if (!built)
+        continue;
+
+      std::ifstream in(out_szs, std::ios::binary | std::ios::ate);
+      EXPECT_TRUE(in.is_open());
+      const auto sz = static_cast<size_t>(in.tellg());
+      std::vector<uint8_t> szs_bytes(sz);
+      in.seekg(0, std::ios::beg);
+      in.read(reinterpret_cast<char *>(szs_bytes.data()),
+              static_cast<std::streamsize>(sz));
+      std::vector<uint8_t> sarc;
+      EXPECT_TRUE(decompress_yaz0(szs_bytes.data(), szs_bytes.size(), sarc));
+      std::vector<SarcEntryOwned> entries;
+      EXPECT_TRUE(parse_sarc_owned(sarc.data(), sarc.size(), entries));
+      const std::vector<uint8_t> *bfres = nullptr;
+      for (const auto &e : entries) {
+        if (e.name == "Output.bfres") {
+          bfres = &e.data;
+          break;
+        }
+      }
+      EXPECT_TRUE(bfres != nullptr);
+      if (!bfres)
+        continue;
+
+      EXPECT_EQ(rd_u32_be(bfres->data() + 0x10u),
+                static_cast<uint32_t>(bfres->size()));
+      const int32_t fska_rel = rd_s32_be(bfres->data() + 0x28u);
+      EXPECT_TRUE(fska_rel != 0);
+      const size_t fska_grp = 0x28u + static_cast<size_t>(fska_rel);
+      const auto clips = parse_dict(*bfres, fska_grp);
+      EXPECT_TRUE(clips.size() > 100u);
+
+      bool checked_run = false, checked_run_plaza = false, checked_wait = false;
+      for (const auto &cl : clips) {
+        const size_t ao = cl.data_off;
+        const int32_t frames = rd_s32_be(bfres->data() + ao + 0x10u);
+        const uint16_t bacnt = rd_u16_be(bfres->data() + ao + 0x14u);
+        const uint32_t num_curve = rd_u32_be(bfres->data() + ao + 0x18u);
+        const uint32_t baked_sz = rd_u32_be(bfres->data() + ao + 0x1Cu);
+        const uint32_t expected_baked =
+            (frames >= 0 && num_curve > 0u)
+                ? num_curve * (static_cast<uint32_t>(frames) + 6u) * 4u
+                : 0u;
+        EXPECT_EQ(baked_sz, expected_baked);
+
+        if (cl.name == "Run" || cl.name == "Run_Plaza" ||
+            cl.name == "Wait_Nrml") {
+          const size_t ba_arr =
+              ao + 0x20u +
+              static_cast<size_t>(rd_s32_be(bfres->data() + ao + 0x20u));
+          bool has_hair_bone = false;
+          uint32_t hair_curves = 0u;
+          for (uint16_t i = 0u; i < bacnt; ++i) {
+            const size_t bo = ba_arr + static_cast<size_t>(i) * 0x18u;
+            const std::string bn = rd_bfres_str(*bfres, bo + 4u);
+            if (bn.rfind("Hair", 0) == 0 || bn.rfind("nape", 0) == 0) {
+              has_hair_bone = true;
+              hair_curves += (*bfres)[bo + 10u];
+            }
+          }
+          EXPECT_TRUE(has_hair_bone);
+          if (cl.name == "Run") {
+            checked_run = true;
+            EXPECT_TRUE(hair_curves > 0u);
+          } else if (cl.name == "Run_Plaza") {
+            checked_run_plaza = true;
+            EXPECT_TRUE(hair_curves > 0u);
+          } else if (cl.name == "Wait_Nrml") {
+            checked_wait = true;
+            // Wait_Nrml has different frameCount between Player00 & Player01
+            EXPECT_EQ(hair_curves, 0u);
+          }
+        }
+      }
+      EXPECT_TRUE(checked_run && checked_run_plaza && checked_wait);
+    }
+  }
+
+  fs::remove_all(tmp_mods, ec);
+}
+
+void test_invisible_headgear_option() {
+  const fs::path tmp_mods =
+      fs::temp_directory_path() / "splatpc_cust_invis_headgear_test";
+  std::error_code ec;
+  fs::remove_all(tmp_mods, ec);
+  fs::create_directories(tmp_mods, ec);
+
+  auto &reg = AppearanceRegistry::instance();
+  reg.initialize(tmp_mods.string());
+
+  // Default should be false
+  CustomizerConfig cfg = reg.config();
+  EXPECT_TRUE(!cfg.hide_headgear);
+
+  // Content hash & wire appearance invariance when toggling hide_headgear
+  cfg.body_model = BodyModelId::Octoling;
+  cfg.hairstyle_id = "s1_octo_curls";
+  cfg.skin_tone_id = "skin_vanilla_3";
+  cfg.eye_color_id = "eye_vanilla_1";
+  const ResolvedAppearance res_visible = reg.resolve(cfg, 0u, 2u, 0u);
+  cfg.hide_headgear = true;
+  const ResolvedAppearance res_hidden = reg.resolve(cfg, 0u, 2u, 0u);
+  EXPECT_EQ(res_visible.local.content_hash, res_hidden.local.content_hash);
+  EXPECT_TRUE(res_hidden.wire.model_type <= 1u);
+  EXPECT_TRUE(res_hidden.wire.skin_color <= 6u);
+  EXPECT_TRUE(res_hidden.wire.eye_color <= 7u);
+
+  // INI save/load round-trip
+  reg.set_config(cfg);
+  EXPECT_TRUE(reg.save_config());
+  cfg.hide_headgear = false;
+  reg.set_config(cfg);
+  EXPECT_TRUE(reg.load_config());
+  EXPECT_TRUE(reg.config().hide_headgear);
+
+  // Reset to vanilla resets hide_headgear to false
+  reg.reset_to_vanilla();
+  EXPECT_TRUE(!reg.config().hide_headgear);
+
+  fs::remove_all(tmp_mods, ec);
+}
+
 } // namespace
 
 int main() {
@@ -672,6 +1145,8 @@ int main() {
   test_yaz0_sarc_roundtrip();
   test_bfres_integration_if_player_pack_present();
   test_ink_color_favorites();
+  test_run_style_and_hybrid_anims();
+  test_invisible_headgear_option();
   if (g_failures > 0) {
     std::fprintf(stderr, "FAILED %d assertions\n", g_failures);
     return 1;

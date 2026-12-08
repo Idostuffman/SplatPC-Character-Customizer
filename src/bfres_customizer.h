@@ -44,6 +44,17 @@ BfresBuildReport build_custom_player_szs(const std::string &player_pack_path,
                                          const LocalRenderPlan &plan,
                                          const std::string &target_fmdl_name);
 
+// Builds a hybrid animation .szs archive (e.g., CustAn_BoyRun_GirlHair.szs or
+// CustAn_GirlRun_BoyHair.szs) inside overlay_model_dir by splicing the hair
+// bone animation tracks from hair_anim_pack_key into every matching FSKA clip
+// of base_anim_pack_key.
+bool build_hybrid_anim_szs(const std::string &player_pack_path,
+                           const std::string &overlay_model_dir,
+                           const std::string &anim_archive_name,
+                           bool base_is_boy_run, bool splice_girl_hair_bones,
+                           std::string *out_szs_path = nullptr,
+                           std::string *out_err = nullptr);
+
 // Deletes temporary/stale CustPl_*.szs files inside overlay_model_dir (keeps up
 // to max_keep newest files).
 void prune_custom_player_archives(const std::string &overlay_model_dir,

@@ -12,6 +12,29 @@ enum class BodyModelId : uint32_t {
   Octoling = 2u,
 };
 
+enum class RunStyleId : uint32_t {
+  MatchBody = 0u,
+  Girl = 1u,
+  Boy = 2u,
+};
+
+inline RunStyleId effective_run_style(BodyModelId body, RunStyleId style) {
+  if (style == RunStyleId::Girl || style == RunStyleId::Boy)
+    return style;
+  return (body == BodyModelId::Boy) ? RunStyleId::Boy : RunStyleId::Girl;
+}
+
+inline const char *run_style_name(RunStyleId style) {
+  switch (style) {
+  case RunStyleId::Girl:
+    return "Girl";
+  case RunStyleId::Boy:
+    return "Boy";
+  default:
+    return "Match Body";
+  }
+}
+
 enum class HairSourceKind : uint8_t {
   GirlNative = 0u,
   BoyNative = 1u,
@@ -98,8 +121,10 @@ struct CustomizerConfig {
   bool vanilla_appearance_mode =
       false; // Always render vanilla locally and online
   bool preserve_helmet_hide_hair = true;
+  bool hide_headgear = false;
 
   BodyModelId body_model = BodyModelId::Girl;
+  RunStyleId run_style = RunStyleId::MatchBody;
   std::string hairstyle_id = "s1_girl_classic";
   std::string skin_tone_id = "skin_vanilla_2";
   std::string eye_color_id = "eye_vanilla_0";
@@ -119,13 +144,35 @@ struct NetworkSafeAppearance {
 struct LocalRenderPlan {
   bool use_custom_model = false;
   BodyModelId body_model = BodyModelId::Girl;
+  RunStyleId run_style = RunStyleId::MatchBody;
   HairstyleDef hairstyle{};
   SkinToneDef skin_tone{};
   EyeColorDef eye_color{};
   bool preserve_helmet_hide_hair = true;
   uint32_t content_hash = 0u;
   std::string custom_archive_name; // e.g., "CustPl_1a2b3c4d"
+  std::string custom_anim_name;    // "Player00_anim", "Player01_anim", or "CustAn_..."
 };
+
+inline bool plan_uses_live_girl_hair(const LocalRenderPlan &plan) {
+  return plan.hairstyle.source == HairSourceKind::GirlNative &&
+         plan.hairstyle.sculpt == HairSculptPreset::None;
+}
+
+inline std::string resolve_plan_anim_name(const LocalRenderPlan &plan) {
+  const RunStyleId eff = effective_run_style(plan.body_model, plan.run_style);
+  if (eff == RunStyleId::Boy) {
+    if (plan_uses_live_girl_hair(plan))
+      return "CustAn_BoyRun_GirlHair";
+    return "Player01_anim";
+  }
+  if (plan.body_model == BodyModelId::Boy &&
+      plan.hairstyle.source == HairSourceKind::BoyNative &&
+      plan.hairstyle.sculpt == HairSculptPreset::None) {
+    return "CustAn_GirlRun_BoyHair";
+  }
+  return "Player00_anim";
+}
 
 struct ResolvedAppearance {
   LocalRenderPlan local{};

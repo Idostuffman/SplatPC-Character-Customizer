@@ -12,6 +12,7 @@
 #include <mutex>
 #include <random>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace char_customizer {
@@ -20,11 +21,13 @@ namespace {
 
 const SplatModHost *g_host = nullptr;
 thread_local int t_local_player_scope = 0;
+thread_local int t_local_custom_scope = 0;
+thread_local bool t_in_mod_set_visible = false;
 
 std::atomic<uint32_t> s_hooks_installed{0u};
 std::atomic<uint32_t> s_hooks_total{0u};
 std::atomic<uint32_t> s_native_hooks_installed{0u};
-std::atomic<uint32_t> s_native_hooks_total{9u};
+std::atomic<uint32_t> s_native_hooks_total{15u};
 std::atomic<uint32_t> s_hook_hits{0u};
 std::atomic<uint32_t> s_runtime_fallbacks{0u};
 std::atomic<bool> s_native_bootstrap_done{false};
@@ -42,6 +45,18 @@ struct PreloadedCustomHolder {
 
 std::mutex s_preload_mutex;
 PreloadedCustomHolder s_preloaded[2]{};
+PreloadedCustomHolder s_preloaded_anim[2]{};
+
+struct HeadgearPartState {
+  uint32_t owner_adapter = 0u;
+  bool game_visible = true;
+  bool forced_hidden = false;
+};
+
+std::mutex s_headgear_mutex;
+std::vector<uint32_t> s_local_custom_owners;
+std::unordered_map<uint32_t, HeadgearPartState> s_headgear_parts;
+std::atomic<uint32_t> s_last_local_player_owner{0u};
 
 std::mutex s_ink_mutex;
 bool s_has_active_ink = false;
@@ -282,6 +297,63 @@ bool is_local_primary_player(const uint8_t *mem, uint32_t player) {
   return slot_idx == local_slot0;
 }
 
+bool hide_headgear_active() {
+  const CustomizerConfig cfg = AppearanceRegistry::instance().config();
+  return cfg.custom_appearances_enabled && !cfg.vanilla_appearance_mode &&
+         cfg.hide_headgear;
+}
+
+void purge_headgear_parts_for_owner_locked(uint32_t owner_adapter) {
+  if (owner_adapter == 0u)
+    return;
+  for (auto it = s_headgear_parts.begin(); it != s_headgear_parts.end();) {
+    if (it->second.owner_adapter == owner_adapter)
+      it = s_headgear_parts.erase(it);
+    else
+      ++it;
+  }
+}
+
+void register_local_custom_owner(uint32_t owner_adapter) {
+  if (owner_adapter == 0u)
+    return;
+  std::lock_guard<std::mutex> lock(s_headgear_mutex);
+  purge_headgear_parts_for_owner_locked(owner_adapter);
+  auto it = std::find(s_local_custom_owners.begin(),
+                      s_local_custom_owners.end(), owner_adapter);
+  if (it == s_local_custom_owners.end()) {
+    if (s_local_custom_owners.size() >= 16u)
+      s_local_custom_owners.erase(s_local_custom_owners.begin());
+    s_local_custom_owners.push_back(owner_adapter);
+  }
+}
+
+void unregister_local_custom_owner(uint32_t owner_adapter) {
+  if (owner_adapter == 0u)
+    return;
+  std::lock_guard<std::mutex> lock(s_headgear_mutex);
+  purge_headgear_parts_for_owner_locked(owner_adapter);
+  s_local_custom_owners.erase(
+      std::remove(s_local_custom_owners.begin(), s_local_custom_owners.end(),
+                  owner_adapter),
+      s_local_custom_owners.end());
+  if (s_last_local_player_owner.load(std::memory_order_relaxed) == owner_adapter)
+    s_last_local_player_owner.store(0u, std::memory_order_relaxed);
+}
+
+bool is_local_headgear_part(const uint8_t *mem, uint32_t part) {
+  if (!mem_ok(mem, part, 0x160u))
+    return false;
+  if (rd32(mem, part + addr::kPlayerCustomPartTypeOff, 0xFFFFFFFFu) != 3u)
+    return false;
+  const uint32_t owner = rd32(mem, part + addr::kPlayerCustomPartOwnerOff, 0u);
+  if (owner == 0u)
+    return false;
+  std::lock_guard<std::mutex> lock(s_headgear_mutex);
+  return std::find(s_local_custom_owners.begin(), s_local_custom_owners.end(),
+                   owner) != s_local_custom_owners.end();
+}
+
 uint32_t allocate_and_load_holder(CPUState *cpu, const std::string &arc_name,
                                   uint32_t heap_ptr) {
   if (!cpu || !cpu->mem || arc_name.empty())
@@ -306,6 +378,30 @@ uint32_t allocate_and_load_holder(CPUState *cpu, const std::string &arc_name,
     return 0u;
   }
   return holder_ptr;
+}
+
+std::string ensure_anim_archive_for_plan(const AppearanceRegistry &reg,
+                                         const LocalRenderPlan &plan) {
+  const std::string target = resolve_plan_anim_name(plan);
+  if (target.rfind("CustAn_", 0) != 0)
+    return target;
+  const std::filesystem::path anim_path =
+      std::filesystem::path(reg.overlay_model_dir()) / (target + ".szs");
+  std::error_code ec;
+  if (std::filesystem::is_regular_file(anim_path, ec))
+    return target;
+  const bool base_is_boy = (target == "CustAn_BoyRun_GirlHair");
+  std::string err;
+  if (build_hybrid_anim_szs(reg.player_pack_path(), reg.overlay_model_dir(),
+                            target, base_is_boy, base_is_boy, nullptr, &err)) {
+    return target;
+  }
+  if (g_host && g_host->log) {
+    g_host->log(SPLATMOD_LOG_WARN, "char_customizer",
+                "Hybrid anim build failed (%s): %s\n", target.c_str(),
+                err.c_str());
+  }
+  return base_is_boy ? "Player01_anim" : "Player00_anim";
 }
 
 // Resolves the compiled Gambit_fn_XXXXXXXX body address from a RebrewU
@@ -376,12 +472,10 @@ void handle_archive_holder_load(CPUState *cpu, OrigFn call_orig) {
   } else if (req_name == "Player00_anim" || req_name == "Player01_anim") {
     const uint32_t req_model = (req_name == "Player01_anim") ? 1u : 0u;
     const ResolvedAppearance resolved = reg.resolve(cfg, req_model, 2u, 0u);
-    if (resolved.local.use_custom_model) {
-      const std::string want_anim =
-          body_anim_archive_name(resolved.local.body_model);
-      if (want_anim != req_name) {
-        redirect = want_anim;
-      }
+    const std::string want_anim =
+        ensure_anim_archive_for_plan(reg, resolved.local);
+    if (!want_anim.empty() && want_anim != req_name) {
+      redirect = want_anim;
     }
   }
 
@@ -435,6 +529,8 @@ void handle_player_mgr_load_archives(CPUState *cpu, OrigFn call_orig) {
     std::lock_guard<std::mutex> lock(s_preload_mutex);
     s_preloaded[0] = PreloadedCustomHolder{};
     s_preloaded[1] = PreloadedCustomHolder{};
+    s_preloaded_anim[0] = PreloadedCustomHolder{};
+    s_preloaded_anim[1] = PreloadedCustomHolder{};
   }
 
   const auto &reg = AppearanceRegistry::instance();
@@ -450,30 +546,39 @@ void handle_player_mgr_load_archives(CPUState *cpu, OrigFn call_orig) {
       continue;
     const std::string req_fmdl = (slot == 1u) ? "Player01" : "Player00";
     const ResolvedAppearance resolved = reg.resolve(cfg, slot, live_s, live_e);
-    if (!resolved.local.use_custom_model)
-      continue;
-
-    const std::string arc_name =
-        ensure_custom_archive_for_fmdl(req_fmdl, nullptr);
-    if (arc_name.empty())
-      continue;
-
-    const uint32_t holder_ptr =
-        allocate_and_load_holder(cpu, arc_name, arg_heap);
-    if (holder_ptr != 0u) {
-      std::lock_guard<std::mutex> lock(s_preload_mutex);
-      s_preloaded[slot] = {arc_mgr, req_fmdl, arc_name, holder_ptr};
-      if (g_host && g_host->log) {
-        g_host->log(SPLATMOD_LOG_INFO, "char_customizer",
-                    "Preloaded custom archive %s into PlayerMgr (arc_mgr=0x%08X)\n",
-                    arc_name.c_str(), arc_mgr);
+    if (resolved.local.use_custom_model) {
+      const std::string arc_name =
+          ensure_custom_archive_for_fmdl(req_fmdl, nullptr);
+      if (!arc_name.empty()) {
+        const uint32_t holder_ptr =
+            allocate_and_load_holder(cpu, arc_name, arg_heap);
+        if (holder_ptr != 0u) {
+          std::lock_guard<std::mutex> lock(s_preload_mutex);
+          s_preloaded[slot] = {arc_mgr, req_fmdl, arc_name, holder_ptr};
+          if (g_host && g_host->log) {
+            g_host->log(SPLATMOD_LOG_INFO, "char_customizer",
+                        "Preloaded custom archive %s into PlayerMgr (arc_mgr=0x%08X)\n",
+                        arc_name.c_str(), arc_mgr);
+          }
+        } else {
+          s_runtime_fallbacks.fetch_add(1u, std::memory_order_relaxed);
+          if (g_host && g_host->log) {
+            g_host->log(SPLATMOD_LOG_WARN, "char_customizer",
+                        "Failed preloading custom archive %s in PlayerMgr (heap=0x%08X)\n",
+                        arc_name.c_str(), arg_heap);
+          }
+        }
       }
-    } else {
-      s_runtime_fallbacks.fetch_add(1u, std::memory_order_relaxed);
-      if (g_host && g_host->log) {
-        g_host->log(SPLATMOD_LOG_WARN, "char_customizer",
-                    "Failed preloading custom archive %s in PlayerMgr (heap=0x%08X)\n",
-                    arc_name.c_str(), arg_heap);
+    }
+
+    const std::string target_anim =
+        ensure_anim_archive_for_plan(reg, resolved.local);
+    if (target_anim.rfind("CustAn_", 0) == 0) {
+      const uint32_t anim_holder =
+          allocate_and_load_holder(cpu, target_anim, arg_heap);
+      if (anim_holder != 0u) {
+        std::lock_guard<std::mutex> lock(s_preload_mutex);
+        s_preloaded_anim[slot] = {arc_mgr, req_fmdl, target_anim, anim_holder};
       }
     }
   }
@@ -514,61 +619,59 @@ void handle_player_model_ctor(CPUState *cpu, OrigFn call_orig) {
   const uint32_t eye_col = rd32(cpu->mem, pinfo + addr::kPlayerInfoEyeCol, 0u);
   const ResolvedAppearance resolved =
       reg.resolve(cfg, model_type, skin_col, eye_col);
-  if (!resolved.local.use_custom_model) {
+  const std::string want_anim_arc =
+      ensure_anim_archive_for_plan(reg, resolved.local);
+  const std::string req_anim_name =
+      (model_type == 1u) ? "Player01_anim" : "Player00_anim";
+  const bool need_anim_override = (want_anim_arc != req_anim_name);
+  if (!resolved.local.use_custom_model && !need_anim_override) {
     call_orig();
     return;
   }
 
   const std::string req_fmdl = (model_type == 1u) ? "Player01" : "Player00";
-  const std::string custom_arc =
-      ensure_custom_archive_for_fmdl(req_fmdl, nullptr);
-  if (custom_arc.empty()) {
-    call_orig();
-    return;
-  }
-
-  const uint32_t model_cnt =
-      rd32(cpu->mem, pmgr + addr::kPlayerMgrModelArcAryOff - 8u, 0u);
-  const uint32_t model_ary =
-      rd32(cpu->mem, pmgr + addr::kPlayerMgrModelArcAryOff, 0u);
-  if (model_type >= model_cnt ||
-      !mem_ok(cpu->mem, model_ary + model_type * 4u, 4u)) {
-    call_orig();
-    return;
-  }
-
   const uint32_t arc_mgr = pmgr + 0x238u;
   uint32_t holder_ptr = 0u;
-  {
-    std::lock_guard<std::mutex> lock(s_preload_mutex);
-    const PreloadedCustomHolder &cached = s_preloaded[model_type];
-    if (cached.arc_mgr_ptr == arc_mgr && cached.fmdl == req_fmdl &&
-        cached.arc_name == custom_arc && cached.holder_ptr != 0u &&
-        mem_ok(cpu->mem, cached.holder_ptr, 8u) &&
-        rd32(cpu->mem, cached.holder_ptr + 0u, 0u) != 0u) {
-      holder_ptr = cached.holder_ptr;
-    }
-  }
+  uint32_t model_ary = 0u;
+  std::string custom_arc = req_fmdl;
 
-  if (holder_ptr == 0u) {
-    holder_ptr = allocate_and_load_holder(cpu, custom_arc, 0u);
-    if (holder_ptr != 0u) {
-      std::lock_guard<std::mutex> lock(s_preload_mutex);
-      s_preloaded[model_type] = {arc_mgr, req_fmdl, custom_arc, holder_ptr};
+  if (resolved.local.use_custom_model) {
+    custom_arc = ensure_custom_archive_for_fmdl(req_fmdl, nullptr);
+    const uint32_t model_cnt =
+        rd32(cpu->mem, pmgr + addr::kPlayerMgrModelArcAryOff - 8u, 0u);
+    model_ary = rd32(cpu->mem, pmgr + addr::kPlayerMgrModelArcAryOff, 0u);
+    if (!custom_arc.empty() && model_type < model_cnt &&
+        mem_ok(cpu->mem, model_ary + model_type * 4u, 4u)) {
+      {
+        std::lock_guard<std::mutex> lock(s_preload_mutex);
+        const PreloadedCustomHolder &cached = s_preloaded[model_type];
+        if (cached.arc_mgr_ptr == arc_mgr && cached.fmdl == req_fmdl &&
+            cached.arc_name == custom_arc && cached.holder_ptr != 0u &&
+            mem_ok(cpu->mem, cached.holder_ptr, 8u) &&
+            rd32(cpu->mem, cached.holder_ptr + 0u, 0u) != 0u) {
+          holder_ptr = cached.holder_ptr;
+        }
+      }
+      if (holder_ptr == 0u) {
+        holder_ptr = allocate_and_load_holder(cpu, custom_arc, 0u);
+        if (holder_ptr != 0u) {
+          std::lock_guard<std::mutex> lock(s_preload_mutex);
+          s_preloaded[model_type] = {arc_mgr, req_fmdl, custom_arc, holder_ptr};
+        }
+      }
     }
-  }
-
-  if (holder_ptr == 0u) {
-    s_runtime_fallbacks.fetch_add(1u, std::memory_order_relaxed);
-    if (g_host && g_host->log) {
-      g_host->log(SPLATMOD_LOG_WARN, "char_customizer",
-                  "PlayerModelCtor failed loading %s; using vanilla\n",
-                  custom_arc.c_str());
+    if (holder_ptr == 0u && !need_anim_override) {
+      s_runtime_fallbacks.fetch_add(1u, std::memory_order_relaxed);
+      if (g_host && g_host->log) {
+        g_host->log(SPLATMOD_LOG_WARN, "char_customizer",
+                    "PlayerModelCtor failed loading %s; using vanilla\n",
+                    custom_arc.c_str());
+      }
+      cpu->r[3] = this_pm;
+      cpu->r[4] = player;
+      call_orig();
+      return;
     }
-    cpu->r[3] = this_pm;
-    cpu->r[4] = player;
-    call_orig();
-    return;
   }
 
   auto try_swap_slot = [&](uint32_t ary_off, uint32_t want_idx,
@@ -597,22 +700,62 @@ void handle_player_model_ctor(CPUState *cpu, OrigFn call_orig) {
     }
   };
 
-  const uint32_t want_anim_idx =
-      (resolved.local.body_model == BodyModelId::Boy) ? 1u : 0u;
+  uint32_t orig_anim = 0u, orig_half = 0u, orig_squid = 0u;
+  bool swapped_anim = false;
+  if (want_anim_arc == "Player00_anim") {
+    swapped_anim = try_swap_slot(addr::kPlayerMgrAnimArcAryOff, 0u, orig_anim);
+  } else if (want_anim_arc == "Player01_anim") {
+    swapped_anim = try_swap_slot(addr::kPlayerMgrAnimArcAryOff, 1u, orig_anim);
+  } else if (want_anim_arc.rfind("CustAn_", 0) == 0) {
+    uint32_t anim_holder = 0u;
+    {
+      std::lock_guard<std::mutex> lock(s_preload_mutex);
+      const PreloadedCustomHolder &ac = s_preloaded_anim[model_type];
+      if (ac.arc_mgr_ptr == arc_mgr && ac.arc_name == want_anim_arc &&
+          ac.holder_ptr != 0u && mem_ok(cpu->mem, ac.holder_ptr, 8u) &&
+          rd32(cpu->mem, ac.holder_ptr + 0u, 0u) != 0u) {
+        anim_holder = ac.holder_ptr;
+      }
+    }
+    if (anim_holder == 0u) {
+      anim_holder = allocate_and_load_holder(cpu, want_anim_arc, 0u);
+      if (anim_holder != 0u) {
+        std::lock_guard<std::mutex> lock(s_preload_mutex);
+        s_preloaded_anim[model_type] = {arc_mgr, req_fmdl, want_anim_arc,
+                                        anim_holder};
+      }
+    }
+    if (anim_holder != 0u) {
+      const uint32_t cnt =
+          rd32(cpu->mem, pmgr + addr::kPlayerMgrAnimArcAryOff - 8u, 0u);
+      const uint32_t ary =
+          rd32(cpu->mem, pmgr + addr::kPlayerMgrAnimArcAryOff, 0u);
+      if (model_type < cnt && ary != 0u &&
+          mem_ok(cpu->mem, ary + model_type * 4u, 4u)) {
+        orig_anim = rd32(cpu->mem, ary + model_type * 4u, 0u);
+        wr32(cpu->mem, ary + model_type * 4u, anim_holder);
+        swapped_anim = true;
+      }
+    } else {
+      const uint32_t fb_idx =
+          (want_anim_arc == "CustAn_BoyRun_GirlHair") ? 1u : 0u;
+      swapped_anim =
+          try_swap_slot(addr::kPlayerMgrAnimArcAryOff, fb_idx, orig_anim);
+    }
+  }
+
   const uint32_t want_form_idx =
       static_cast<uint32_t>(resolved.local.body_model);
-
-  uint32_t orig_anim = 0u, orig_half = 0u, orig_squid = 0u;
-  const bool swapped_anim =
-      try_swap_slot(addr::kPlayerMgrAnimArcAryOff, want_anim_idx, orig_anim);
   const bool swapped_half =
       try_swap_slot(addr::kPlayerMgrHalfArcAryOff, want_form_idx, orig_half);
   const bool swapped_squid =
       try_swap_slot(addr::kPlayerMgrSquidArcAryOff, want_form_idx, orig_squid);
 
-  const uint32_t orig_model_holder =
-      rd32(cpu->mem, model_ary + model_type * 4u, 0u);
-  wr32(cpu->mem, model_ary + model_type * 4u, holder_ptr);
+  uint32_t orig_model_holder = 0u;
+  if (holder_ptr != 0u) {
+    orig_model_holder = rd32(cpu->mem, model_ary + model_type * 4u, 0u);
+    wr32(cpu->mem, model_ary + model_type * 4u, holder_ptr);
+  }
 
   ++t_local_player_scope;
   cpu->r[3] = this_pm;
@@ -622,7 +765,9 @@ void handle_player_model_ctor(CPUState *cpu, OrigFn call_orig) {
 
   // Immediately restore PlayerMgr tables so every other player & bot uses
   // unmodified vanilla assets.
-  wr32(cpu->mem, model_ary + model_type * 4u, orig_model_holder);
+  if (holder_ptr != 0u) {
+    wr32(cpu->mem, model_ary + model_type * 4u, orig_model_holder);
+  }
   if (swapped_anim)
     restore_slot(addr::kPlayerMgrAnimArcAryOff, orig_anim);
   if (swapped_half)
@@ -793,6 +938,105 @@ void handle_gfx_set_team_color(CPUState *cpu, OrigFn call_orig) {
   call_orig();
 }
 
+template <typename OrigFn>
+void handle_player_custom_mgr_setup(CPUState *cpu, OrigFn call_orig) {
+  if (cpu && cpu->mem &&
+      mem_ok(cpu->mem, cpu->r[3] + addr::kPlayerCustomMgrOwnerOff, 4u)) {
+    const uint32_t owner =
+        rd32(cpu->mem, cpu->r[3] + addr::kPlayerCustomMgrOwnerOff, 0u);
+    if (owner != 0u) {
+      if (t_local_custom_scope > 0)
+        register_local_custom_owner(owner);
+      else
+        unregister_local_custom_owner(owner);
+    }
+  }
+  call_orig();
+}
+
+template <typename OrigFn>
+void handle_custom_part_set_visible(CPUState *cpu, OrigFn call_orig) {
+  if (!t_in_mod_set_visible && cpu && cpu->mem &&
+      is_local_headgear_part(cpu->mem, cpu->r[3])) {
+    const uint32_t part = cpu->r[3];
+    const uint32_t owner =
+        rd32(cpu->mem, part + addr::kPlayerCustomPartOwnerOff, 0u);
+    const bool want_hide = hide_headgear_active();
+    {
+      std::lock_guard<std::mutex> lock(s_headgear_mutex);
+      auto &st = s_headgear_parts[part];
+      st.owner_adapter = owner;
+      if (cpu->lr != addr::kPlayerCustomPartOnModelLoadedSetVisLr) {
+        st.game_visible = (cpu->r[4] != 0u);
+      }
+      st.forced_hidden = want_hide;
+    }
+    if (want_hide) {
+      cpu->r[4] = 0u;
+    }
+  }
+  call_orig();
+}
+
+template <typename OrigFn>
+void handle_custom_part_draw(CPUState *cpu, OrigFn call_orig) {
+  if (!cpu || !cpu->mem) {
+    call_orig();
+    return;
+  }
+  const uint32_t part = cpu->r[3];
+  if (is_local_headgear_part(cpu->mem, part) &&
+      rd32(cpu->mem, part + addr::kPlayerCustomPartModelOff, 0u) != 0u) {
+    const bool want_hide = hide_headgear_active();
+    const bool cur_vis =
+        (rd8(cpu->mem, part + addr::kPlayerCustomPartVisInitOff, 0u) == 0u) ||
+        (rd8(cpu->mem, part + addr::kPlayerCustomPartVisFlagOff, 0u) != 0u);
+    if (want_hide && cur_vis) {
+      {
+        std::lock_guard<std::mutex> lock(s_headgear_mutex);
+        auto &st = s_headgear_parts[part];
+        if (st.owner_adapter == 0u || !st.forced_hidden) {
+          st.owner_adapter =
+              rd32(cpu->mem, part + addr::kPlayerCustomPartOwnerOff, 0u);
+          st.game_visible = true;
+        }
+        st.forced_hidden = true;
+      }
+      t_in_mod_set_visible = true;
+      call_guest_frame(cpu, addr::kPlayerCustomPartSetVisible, {part, 0u});
+      t_in_mod_set_visible = false;
+      cpu->r[3] = part;
+    } else if (!want_hide && !cur_vis) {
+      bool should_restore = false;
+      {
+        std::lock_guard<std::mutex> lock(s_headgear_mutex);
+        auto it = s_headgear_parts.find(part);
+        if (it != s_headgear_parts.end() && it->second.forced_hidden &&
+            it->second.game_visible) {
+          it->second.forced_hidden = false;
+          should_restore = true;
+        }
+      }
+      if (should_restore) {
+        t_in_mod_set_visible = true;
+        call_guest_frame(cpu, addr::kPlayerCustomPartSetVisible, {part, 1u});
+        t_in_mod_set_visible = false;
+        cpu->r[3] = part;
+      }
+    }
+  }
+  call_orig();
+}
+
+template <typename OrigFn>
+void handle_custom_part_apply_head_hide(CPUState *cpu, OrigFn call_orig) {
+  if (cpu && cpu->mem && hide_headgear_active() &&
+      is_local_headgear_part(cpu->mem, cpu->r[3])) {
+    return;
+  }
+  call_orig();
+}
+
 // ---- Vtable / Indirect Bootstrap & Scene Guest Hooks ----
 SPLAT_DEFINE_GUEST_HOOK(HookBootstrapPlayerMgrLoad)
 SPLAT_DEFINE_GUEST_HOOK(HookBootstrapPlayerInitSubobjs)
@@ -828,6 +1072,14 @@ SPLAT_DEFINE_NATIVE_HOOK(NativeGfxGetTeamColor, void,
                          (CPUState * cpu, uint8_t *mem))
 SPLAT_DEFINE_NATIVE_HOOK(NativeGfxSetTeamColor, void,
                          (CPUState * cpu, uint8_t *mem))
+SPLAT_DEFINE_NATIVE_HOOK(NativePlayerCustomMgrSetup, void,
+                         (CPUState * cpu, uint8_t *mem))
+SPLAT_DEFINE_NATIVE_HOOK(NativeCustomPartSetVisible, void,
+                         (CPUState * cpu, uint8_t *mem))
+SPLAT_DEFINE_NATIVE_HOOK(NativeCustomPartDraw, void,
+                         (CPUState * cpu, uint8_t *mem))
+SPLAT_DEFINE_NATIVE_HOOK(NativeCustomPartApplyHeadHide, void,
+                         (CPUState * cpu, uint8_t *mem))
 
 // ---- Fallback Guest Hooks (only used if _entry body resolution fails) ----
 SPLAT_DEFINE_GUEST_HOOK(HookArchiveHolderLoad)
@@ -841,6 +1093,10 @@ SPLAT_DEFINE_GUEST_HOOK(HookPlayerInfoPackEnl)
 SPLAT_DEFINE_GUEST_HOOK(HookPlayerInfoUnpackEnl)
 SPLAT_DEFINE_GUEST_HOOK(HookGfxGetTeamColor)
 SPLAT_DEFINE_GUEST_HOOK(HookGfxSetTeamColor)
+SPLAT_DEFINE_GUEST_HOOK(HookPlayerCustomMgrSetup)
+SPLAT_DEFINE_GUEST_HOOK(HookCustomPartSetVisible)
+SPLAT_DEFINE_GUEST_HOOK(HookCustomPartDraw)
+SPLAT_DEFINE_GUEST_HOOK(HookCustomPartApplyHeadHide)
 
 void ensure_native_body_hooks_installed(CPUState *cpu) {
   if (s_native_bootstrap_done.load(std::memory_order_acquire))
@@ -853,7 +1109,7 @@ void ensure_native_body_hooks_installed(CPUState *cpu) {
     return;
 
   uint32_t native_ok = 0u;
-  constexpr uint32_t native_total = 11u;
+  constexpr uint32_t native_total = 15u;
 
   auto install_body_or_fallback = [&](const char *name, uint32_t guest_addr,
                                       HookPriority prio, auto install_native,
@@ -966,6 +1222,44 @@ void ensure_native_body_hooks_installed(CPUState *cpu) {
         return HookGfxSetTeamColor::InstallAt(g_host, addr::kGfxSetTeamColor,
                                               p);
       });
+  install_body_or_fallback(
+      "PlayerCustomMgrSetup", addr::kPlayerCustomMgrSetup, HookPriority::HIGH,
+      [&](void *b, HookPriority p) {
+        return NativePlayerCustomMgrSetup::InstallAt(g_host, b, p);
+      },
+      [&](HookPriority p) {
+        return HookPlayerCustomMgrSetup::InstallAt(
+            g_host, addr::kPlayerCustomMgrSetup, p);
+      });
+  install_body_or_fallback(
+      "CustomPartSetVisible", addr::kPlayerCustomPartSetVisible,
+      HookPriority::HIGH,
+      [&](void *b, HookPriority p) {
+        return NativeCustomPartSetVisible::InstallAt(g_host, b, p);
+      },
+      [&](HookPriority p) {
+        return HookCustomPartSetVisible::InstallAt(
+            g_host, addr::kPlayerCustomPartSetVisible, p);
+      });
+  install_body_or_fallback(
+      "CustomPartDraw", addr::kPlayerCustomPartDraw, HookPriority::HIGH,
+      [&](void *b, HookPriority p) {
+        return NativeCustomPartDraw::InstallAt(g_host, b, p);
+      },
+      [&](HookPriority p) {
+        return HookCustomPartDraw::InstallAt(g_host,
+                                             addr::kPlayerCustomPartDraw, p);
+      });
+  install_body_or_fallback(
+      "CustomPartApplyHeadHide", addr::kPlayerCustomPartApplyHeadHide,
+      HookPriority::HIGH,
+      [&](void *b, HookPriority p) {
+        return NativeCustomPartApplyHeadHide::InstallAt(g_host, b, p);
+      },
+      [&](HookPriority p) {
+        return HookCustomPartApplyHeadHide::InstallAt(
+            g_host, addr::kPlayerCustomPartApplyHeadHide, p);
+      });
 
   s_native_hooks_installed.store(native_ok, std::memory_order_relaxed);
   s_native_hooks_total.store(native_total, std::memory_order_relaxed);
@@ -987,7 +1281,9 @@ void run_in_local_scope(CPUState *cpu, bool clear_plaza) {
   if (clear_plaza)
     s_in_plaza.store(false, std::memory_order_relaxed);
   ++t_local_player_scope;
+  ++t_local_custom_scope;
   HookT::Orig(cpu);
+  --t_local_custom_scope;
   --t_local_player_scope;
 }
 
@@ -1018,12 +1314,27 @@ void HookBootstrapPlayerMgrLoad::Callback(CPUState *cpu, uint32_t) {
 
 void HookBootstrapPlayerInitSubobjs::Callback(CPUState *cpu, uint32_t) {
   ensure_native_body_hooks_installed(cpu);
+  const bool is_local =
+      (cpu && cpu->mem && is_local_primary_player(cpu->mem, cpu->r[3]));
+  if (is_local)
+    ++t_local_custom_scope;
   Orig(cpu);
+  if (is_local)
+    --t_local_custom_scope;
 }
 
 void HookBootstrapPlayerCalc::Callback(CPUState *cpu, uint32_t) {
   if (!s_native_bootstrap_done.load(std::memory_order_acquire))
     ensure_native_body_hooks_installed(cpu);
+  if (cpu && cpu->mem && is_local_primary_player(cpu->mem, cpu->r[3])) {
+    const uint32_t owner =
+        rd32(cpu->mem, cpu->r[3] + addr::kPlayerCustomOwnerAdapterOff, 0u);
+    if (owner != 0u &&
+        owner != s_last_local_player_owner.load(std::memory_order_relaxed)) {
+      register_local_custom_owner(owner);
+      s_last_local_player_owner.store(owner, std::memory_order_relaxed);
+    }
+  }
   Orig(cpu);
 }
 
@@ -1082,6 +1393,18 @@ void NativeGfxGetTeamColor::Callback(CPUState *cpu, uint8_t *mem) {
 void NativeGfxSetTeamColor::Callback(CPUState *cpu, uint8_t *mem) {
   handle_gfx_set_team_color(cpu, [&]() { Orig(cpu, mem); });
 }
+void NativePlayerCustomMgrSetup::Callback(CPUState *cpu, uint8_t *mem) {
+  handle_player_custom_mgr_setup(cpu, [&]() { Orig(cpu, mem); });
+}
+void NativeCustomPartSetVisible::Callback(CPUState *cpu, uint8_t *mem) {
+  handle_custom_part_set_visible(cpu, [&]() { Orig(cpu, mem); });
+}
+void NativeCustomPartDraw::Callback(CPUState *cpu, uint8_t *mem) {
+  handle_custom_part_draw(cpu, [&]() { Orig(cpu, mem); });
+}
+void NativeCustomPartApplyHeadHide::Callback(CPUState *cpu, uint8_t *mem) {
+  handle_custom_part_apply_head_hide(cpu, [&]() { Orig(cpu, mem); });
+}
 
 void HookArchiveHolderLoad::Callback(CPUState *cpu, uint32_t) {
   handle_archive_holder_load(cpu, [&]() { Orig(cpu); });
@@ -1115,6 +1438,18 @@ void HookGfxGetTeamColor::Callback(CPUState *cpu, uint32_t) {
 }
 void HookGfxSetTeamColor::Callback(CPUState *cpu, uint32_t) {
   handle_gfx_set_team_color(cpu, [&]() { Orig(cpu); });
+}
+void HookPlayerCustomMgrSetup::Callback(CPUState *cpu, uint32_t) {
+  handle_player_custom_mgr_setup(cpu, [&]() { Orig(cpu); });
+}
+void HookCustomPartSetVisible::Callback(CPUState *cpu, uint32_t) {
+  handle_custom_part_set_visible(cpu, [&]() { Orig(cpu); });
+}
+void HookCustomPartDraw::Callback(CPUState *cpu, uint32_t) {
+  handle_custom_part_draw(cpu, [&]() { Orig(cpu); });
+}
+void HookCustomPartApplyHeadHide::Callback(CPUState *cpu, uint32_t) {
+  handle_custom_part_apply_head_hide(cpu, [&]() { Orig(cpu); });
 }
 
 } // namespace
@@ -1224,6 +1559,8 @@ bool rebuild_active_appearance(std::string *out_status) {
   const CustomizerConfig cfg = reg.config();
   const ResolvedAppearance res0 = reg.resolve(cfg, 0u, 2u, 0u);
   const ResolvedAppearance res1 = reg.resolve(cfg, 1u, 2u, 0u);
+  ensure_anim_archive_for_plan(reg, res0.local);
+  ensure_anim_archive_for_plan(reg, res1.local);
   if (!res0.local.use_custom_model && !res1.local.use_custom_model) {
     reg.set_active_custom_archive("", 0u, "Vanilla appearance active");
     if (out_status)
@@ -1293,7 +1630,7 @@ bool install_hooks(const SplatModHost *host) {
 
   s_native_bootstrap_done.store(false, std::memory_order_relaxed);
   s_native_hooks_installed.store(0u, std::memory_order_relaxed);
-  s_native_hooks_total.store(11u, std::memory_order_relaxed);
+  s_native_hooks_total.store(15u, std::memory_order_relaxed);
   s_in_plaza.store(false, std::memory_order_relaxed);
   s_pending_plaza_reload.store(false, std::memory_order_relaxed);
 
@@ -1375,6 +1712,10 @@ void uninstall_hooks(const SplatModHost *host) {
     NativePlayerInfoUnpackEnl::Uninstall(host);
     NativeGfxGetTeamColor::Uninstall(host);
     NativeGfxSetTeamColor::Uninstall(host);
+    NativePlayerCustomMgrSetup::Uninstall(host);
+    NativeCustomPartSetVisible::Uninstall(host);
+    NativeCustomPartDraw::Uninstall(host);
+    NativeCustomPartApplyHeadHide::Uninstall(host);
 
     HookArchiveHolderLoad::Uninstall(host);
     HookPlayerMgrLoadArchives::Uninstall(host);
@@ -1387,12 +1728,22 @@ void uninstall_hooks(const SplatModHost *host) {
     HookPlayerInfoUnpackEnl::Uninstall(host);
     HookGfxGetTeamColor::Uninstall(host);
     HookGfxSetTeamColor::Uninstall(host);
+    HookPlayerCustomMgrSetup::Uninstall(host);
+    HookCustomPartSetVisible::Uninstall(host);
+    HookCustomPartDraw::Uninstall(host);
+    HookCustomPartApplyHeadHide::Uninstall(host);
   }
   {
     std::lock_guard<std::mutex> lock(s_preload_mutex);
     s_preloaded[0] = PreloadedCustomHolder{};
     s_preloaded[1] = PreloadedCustomHolder{};
   }
+  {
+    std::lock_guard<std::mutex> lock(s_headgear_mutex);
+    s_local_custom_owners.clear();
+    s_headgear_parts.clear();
+  }
+  s_last_local_player_owner.store(0u, std::memory_order_relaxed);
   {
     std::lock_guard<std::mutex> lock(s_ink_mutex);
     s_has_active_ink = false;

@@ -38,6 +38,17 @@ constexpr uint32_t kPlayerModelTypeOff =
 constexpr uint32_t kPlayerSlotIdxOff = 0x9Cu;    // u32 (0..7) player slot index
 constexpr uint32_t kPlayerInfoPtrOff = 0xA4u;    // Cmn::PlayerInfo*
 constexpr uint32_t kPlayerMgrBackPtrOff = 0xA8u; // Game::PlayerMgr*
+constexpr uint32_t kPlayerCustomMgrOff = 0x77Cu; // Cmn::PlayerCustomMgr*
+constexpr uint32_t kPlayerCustomOwnerAdapterOff = 0x780u; // PlayerCustom OwnerAdapter*
+
+// Cmn::PlayerCustomMgr / Cmn::PlayerCustomPart offsets
+constexpr uint32_t kPlayerCustomMgrOwnerOff = 0x23Cu; // OwnerAdapter*
+constexpr uint32_t kPlayerCustomPartModelOff = 0x08u; // gsys::Model*
+constexpr uint32_t kPlayerCustomPartOwnerOff = 0x50u; // OwnerAdapter*
+constexpr uint32_t kPlayerCustomPartSlotOff = 0x54u;  // u32 (3=head, 7=head preview)
+constexpr uint32_t kPlayerCustomPartTypeOff = 0x60u;  // u32 (3=headgear)
+constexpr uint32_t kPlayerCustomPartVisInitOff = 0x158u; // u8
+constexpr uint32_t kPlayerCustomPartVisFlagOff = 0x159u; // u8
 
 // PlayerMgr preloaded ArchiveHolder* arrays (8-byte ArchiveHolder[5] or ptr
 // arrays) Verified in Gambit_fn_026BB2C0 (0x026BB344..0x026BB390): For index m
@@ -64,6 +75,16 @@ constexpr uint32_t kSetSkinColor =
     0x021A63A4u; // (PlayerCustom* obj, AnimHolder* anim, u32 skin_id)
 constexpr uint32_t kSetEyeColor =
     0x021A63F0u; // (PlayerCustom* obj, AnimHolder* anim, u32 eye_id)
+constexpr uint32_t kPlayerCustomMgrSetup =
+    0x02199E08u; // (Cmn::PlayerCustomMgr* this)
+constexpr uint32_t kPlayerCustomPartDraw =
+    0x0219F1B0u; // (Cmn::PlayerCustomPart* this)
+constexpr uint32_t kPlayerCustomPartApplyHeadHide =
+    0x0219F20Cu; // (Cmn::PlayerCustomPart* this)
+constexpr uint32_t kPlayerCustomPartSetVisible =
+    0x0219F34Cu; // (Cmn::PlayerCustomPart* this, u8 visible)
+constexpr uint32_t kPlayerCustomPartOnModelLoadedSetVisLr =
+    0x0219FA88u; // LR inside 0x0219F910 / 0x0219F914 async finish replay
 constexpr uint32_t kGfxGetTeamColor =
     0x02042094u; // (Color4f out[3], GfxSetting*, const s32* mode, ...)
 constexpr uint32_t kGfxSetTeamColor =

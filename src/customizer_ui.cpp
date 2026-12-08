@@ -4,6 +4,8 @@
 #include "customizer_hooks.h"
 
 #include <algorithm>
+#include <array>
+#include <cstdint>
 #include <cstdio>
 #include <string>
 
@@ -52,16 +54,65 @@ void begin_row(const SplatModUi *ui, const SplatModUiEx *ex, const char *label,
   }
 }
 
-void draw_swatch(const SplatModUi *ui, const SplatModUiEx *ex, float r, float g,
-                 float b) {
-  if (!ex)
+struct SwatchSlot {
+  uint64_t epoch = 0u;
+  uint32_t rgb_key = 0xFFFFFFFFu;
+  uint64_t tex_id = 0u;
+};
+
+void draw_swatch(const SplatModUi *ui, const SplatModUiEx *ex, size_t slot_idx,
+                 float r, float g, float b) {
+  static std::array<SwatchSlot, 3> s_swatches{};
+  if (!ex || slot_idx >= s_swatches.size())
     return;
   ui->same_line(ui->user);
-  const float sx = ex->get_cursor_x(ui->user);
-  const float sy = ex->get_cursor_y(ui->user);
-  ex->draw_rect_filled(ui->user, sx, sy + 2.0f, 18.0f, 18.0f, r, g, b, 1.0f,
-                       2.0f);
-  ex->dummy(ui->user, 18.0f, 18.0f);
+
+  auto to_u8 = [](float v) -> uint8_t {
+    return static_cast<uint8_t>(std::clamp(v * 255.0f + 0.5f, 0.0f, 255.0f));
+  };
+  const uint8_t cr = to_u8(r);
+  const uint8_t cg = to_u8(g);
+  const uint8_t cb = to_u8(b);
+  const uint32_t rgb_key = (static_cast<uint32_t>(cr) << 16u) |
+                           (static_cast<uint32_t>(cg) << 8u) |
+                           static_cast<uint32_t>(cb);
+
+  if (ex->create_rgba_texture && ex->image_rounded) {
+    SwatchSlot &sw = s_swatches[slot_idx];
+    const uint64_t cur_epoch =
+        ex->texture_epoch ? ex->texture_epoch(ui->user) : 0u;
+    if (sw.tex_id == 0u || sw.epoch != cur_epoch || sw.rgb_key != rgb_key) {
+      if (sw.tex_id != 0u && sw.epoch == cur_epoch && ex->destroy_texture) {
+        ex->destroy_texture(ui->user, sw.tex_id);
+      }
+      sw.tex_id = 0u;
+      uint8_t rgba[4u * 4u * 4u];
+      for (size_t i = 0u; i < 16u; ++i) {
+        rgba[i * 4u + 0u] = cr;
+        rgba[i * 4u + 1u] = cg;
+        rgba[i * 4u + 2u] = cb;
+        rgba[i * 4u + 3u] = 255u;
+      }
+      sw.tex_id = ex->create_rgba_texture(ui->user, rgba, 4u, 4u);
+      sw.epoch = cur_epoch;
+      sw.rgb_key = rgb_key;
+    }
+    if (sw.tex_id != 0u) {
+      ex->image_rounded(ui->user, sw.tex_id, 18.0f, 18.0f, 3.0f, 0.85f, 0.85f,
+                        0.90f, 0.45f);
+      return;
+    }
+  }
+
+  char sw_lbl[24];
+  std::snprintf(sw_lbl, sizeof(sw_lbl), "##sw_%zu", slot_idx);
+  ui->begin_disabled(ui->user, true);
+  ex->push_style_color(ui->user, SPLATMOD_COL_BUTTON, r, g, b, 1.0f);
+  ex->push_style_color(ui->user, SPLATMOD_COL_BUTTON_HOVERED, r, g, b, 1.0f);
+  ex->push_style_color(ui->user, SPLATMOD_COL_BUTTON_ACTIVE, r, g, b, 1.0f);
+  ex->button_ex(ui->user, sw_lbl, 18.0f, 18.0f);
+  ex->pop_style_color(ui->user, 3);
+  ui->end_disabled(ui->user);
 }
 
 } // namespace
@@ -125,6 +176,26 @@ int draw_customizer_menu_page(const SplatModUi *ui, void *) {
     changed = true;
   }
 
+  // Run / Walk Animation Style
+  begin_row(ui, ex, "Run Style", col_x);
+  if (choice_button(ui, ex, "Match Body##run_0",
+                    cfg.run_style == RunStyleId::MatchBody)) {
+    cfg.run_style = RunStyleId::MatchBody;
+    changed = true;
+  }
+  ui->same_line(ui->user);
+  if (choice_button(ui, ex, "Girl Run##run_1",
+                    cfg.run_style == RunStyleId::Girl)) {
+    cfg.run_style = RunStyleId::Girl;
+    changed = true;
+  }
+  ui->same_line(ui->user);
+  if (choice_button(ui, ex, "Boy Run##run_2",
+                    cfg.run_style == RunStyleId::Boy)) {
+    cfg.run_style = RunStyleId::Boy;
+    changed = true;
+  }
+
   // Hairstyle
   const size_t h_idx = find_index_or_zero(
       hairs, [&](const HairstyleDef &h) { return h.id == cfg.hairstyle_id; });
@@ -164,7 +235,7 @@ int draw_customizer_menu_page(const SplatModUi *ui, void *) {
     changed = true;
   }
   if (!eyes.empty()) {
-    draw_swatch(ui, ex, eyes[e_idx].preview_r, eyes[e_idx].preview_g,
+    draw_swatch(ui, ex, 0u, eyes[e_idx].preview_r, eyes[e_idx].preview_g,
                 eyes[e_idx].preview_b);
     ui->same_line(ui->user);
     char e_buf[128];
@@ -190,7 +261,7 @@ int draw_customizer_menu_page(const SplatModUi *ui, void *) {
     changed = true;
   }
   if (!skins.empty()) {
-    draw_swatch(ui, ex, skins[s_idx].preview_r, skins[s_idx].preview_g,
+    draw_swatch(ui, ex, 1u, skins[s_idx].preview_r, skins[s_idx].preview_g,
                 skins[s_idx].preview_b);
     ui->same_line(ui->user);
     char s_buf[128];
@@ -229,7 +300,7 @@ int draw_customizer_menu_page(const SplatModUi *ui, void *) {
                   active_favs.size());
     ui->text_colored(ui->user, 0.45f, 0.90f, 1.0f, 1.0f, mode_buf);
     if (stats.has_active_ink_color) {
-      draw_swatch(ui, ex, stats.active_ink_r, stats.active_ink_g,
+      draw_swatch(ui, ex, 2u, stats.active_ink_r, stats.active_ink_g,
                   stats.active_ink_b);
       ui->same_line(ui->user);
       char active_buf[96];
@@ -267,8 +338,7 @@ int draw_customizer_menu_page(const SplatModUi *ui, void *) {
 
     bool toggled = false;
     if (ex) {
-      const float bx = ex->get_cursor_x(ui->user);
-      const float by = ex->get_cursor_y(ui->user);
+      ex->push_style_var_f(ui->user, SPLATMOD_VAR_FRAME_BORDER_SIZE, 1.5f);
       if (is_selected) {
         const float luma = 0.299f * c.r + 0.587f * c.g + 0.114f * c.b;
         const float tr = (luma > 0.50f) ? 0.05f : 0.98f;
@@ -283,20 +353,28 @@ int draw_customizer_menu_page(const SplatModUi *ui, void *) {
         ex->push_style_color(ui->user, SPLATMOD_COL_BUTTON_ACTIVE,
                              c.r * 0.80f, c.g * 0.80f, c.b * 0.80f, 1.0f);
         ex->push_style_color(ui->user, SPLATMOD_COL_TEXT, tr, tg, tb, 1.0f);
+        ex->push_style_color(ui->user, SPLATMOD_COL_BORDER, 1.0f, 1.0f, 1.0f,
+                             0.95f);
+        toggled = ex->button_ex(ui->user, lbl, btn_w, 26.0f);
+        ex->pop_style_color(ui->user, 5);
+      } else {
+        ex->push_style_color(ui->user, SPLATMOD_COL_BUTTON,
+                             c.r * 0.22f + 0.08f, c.g * 0.22f + 0.08f,
+                             c.b * 0.22f + 0.08f, 0.95f);
+        ex->push_style_color(ui->user, SPLATMOD_COL_BUTTON_HOVERED,
+                             std::min(1.0f, c.r * 0.36f + 0.12f),
+                             std::min(1.0f, c.g * 0.36f + 0.12f),
+                             std::min(1.0f, c.b * 0.36f + 0.12f), 1.0f);
+        ex->push_style_color(ui->user, SPLATMOD_COL_BUTTON_ACTIVE,
+                             std::min(1.0f, c.r * 0.50f + 0.10f),
+                             std::min(1.0f, c.g * 0.50f + 0.10f),
+                             std::min(1.0f, c.b * 0.50f + 0.10f), 1.0f);
+        ex->push_style_color(ui->user, SPLATMOD_COL_BORDER, c.r, c.g, c.b,
+                             0.95f);
         toggled = ex->button_ex(ui->user, lbl, btn_w, 26.0f);
         ex->pop_style_color(ui->user, 4);
-      } else {
-        ex->push_style_color(ui->user, SPLATMOD_COL_BUTTON, 0.14f, 0.15f,
-                             0.19f, 0.90f);
-        ex->push_style_color(ui->user, SPLATMOD_COL_BUTTON_HOVERED, 0.22f,
-                             0.24f, 0.30f, 0.95f);
-        ex->push_style_color(ui->user, SPLATMOD_COL_BUTTON_ACTIVE, 0.18f, 0.20f,
-                             0.25f, 1.0f);
-        toggled = ex->button_ex(ui->user, lbl, btn_w, 26.0f);
-        ex->pop_style_color(ui->user, 3);
-        ex->draw_rect_filled(ui->user, bx + 2.0f, by + 3.0f, 5.0f, 20.0f, c.r,
-                             c.g, c.b, 1.0f, 2.0f);
       }
+      ex->pop_style_var(ui->user, 1);
     } else {
       toggled = ui->button(ui->user, lbl, btn_w);
     }
@@ -365,18 +443,32 @@ int draw_customizer_menu_page(const SplatModUi *ui, void *) {
 
   // ---- Options ----
   ui->separator_text(ui->user, "Options");
+  bool other_option_changed = false;
+  bool hide_headgear_changed = false;
   if (ui->checkbox(ui->user, "Enable custom appearances",
-                   &cfg.custom_appearances_enabled))
+                   &cfg.custom_appearances_enabled)) {
     changed = true;
+    other_option_changed = true;
+  }
   if (ui->checkbox(ui->user, "Vanilla appearance mode",
-                   &cfg.vanilla_appearance_mode))
+                   &cfg.vanilla_appearance_mode)) {
     changed = true;
+    other_option_changed = true;
+  }
   if (ui->checkbox(ui->user, "Multiplayer compatibility (vanilla wire safety)",
-                   &cfg.multiplayer_compatibility))
+                   &cfg.multiplayer_compatibility)) {
     changed = true;
+    other_option_changed = true;
+  }
   if (ui->checkbox(ui->user, "Hide hair under helmets",
-                   &cfg.preserve_helmet_hide_hair))
+                   &cfg.preserve_helmet_hide_hair)) {
     changed = true;
+    other_option_changed = true;
+  }
+  if (ui->checkbox(ui->user, "Invisible headgear", &cfg.hide_headgear)) {
+    changed = true;
+    hide_headgear_changed = true;
+  }
 
   ui->spacing(ui->user);
 
@@ -409,9 +501,13 @@ int draw_customizer_menu_page(const SplatModUi *ui, void *) {
     reg.set_config(cfg);
     reg.save_config();
     s_status_is_warning = false;
-    s_status_banner = stats.in_plaza
-                          ? "Selection saved - click Apply & Reload Plaza."
-                          : "Selection saved - click Apply.";
+    if (hide_headgear_changed && !other_option_changed) {
+      s_status_banner = "Invisible headgear updated (applies immediately).";
+    } else {
+      s_status_banner = stats.in_plaza
+                            ? "Selection saved - click Apply & Reload Plaza."
+                            : "Selection saved - click Apply.";
+    }
   }
 
   if (!s_status_banner.empty()) {
