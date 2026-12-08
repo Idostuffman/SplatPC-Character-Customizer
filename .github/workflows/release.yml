@@ -1,0 +1,291 @@
+name: Build & Release
+
+on:
+  push:
+    branches: ['**']
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: 'Automatic SemVer bump if tag is empty'
+        required: false
+        type: choice
+        options:
+          - patch
+          - minor
+          - major
+        default: patch
+      tag:
+        description: 'Optional explicit release tag override (e.g. v1.1.0)'
+        required: false
+        type: string
+        default: ''
+      prerelease:
+        description: 'Mark the GitHub Release as a pre-release'
+        required: false
+        type: boolean
+        default: false
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') && github.event_name != 'workflow_dispatch' }}
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows:
+    name: Build & Test (Windows x64)
+    runs-on: windows-2022
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure & build mod
+        shell: pwsh
+        run: |
+          cmake -S . -B build -A x64 -DCUSTOMIZER_BUILD_TESTS=ON
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build build --config Release --parallel
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run tests
+        shell: pwsh
+        run: |
+          ctest --test-dir build -C Release --output-on-failure
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Package Windows artifacts
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist/stage/mods | Out-Null
+          Copy-Item build/Release/character_customizer.dll dist/character_customizer.dll
+          Copy-Item build/Release/character_customizer.dll dist/stage/mods/character_customizer.dll
+          if (Test-Path README.md) { Copy-Item README.md dist/stage/README.md }
+          Compress-Archive -Path dist/stage/* -DestinationPath dist/SplatPC-Character-Customizer-windows-x64.zip -Force
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: character_customizer-windows-x64
+          path: |
+            dist/character_customizer.dll
+            dist/SplatPC-Character-Customizer-windows-x64.zip
+          if-no-files-found: error
+
+  build-linux:
+    name: Build & Test (Linux x64)
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure & build mod
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCUSTOMIZER_BUILD_TESTS=ON
+          cmake --build build --parallel "$(nproc)"
+
+      - name: Run tests
+        run: ctest --test-dir build --output-on-failure
+
+      - name: Package Linux artifacts
+        run: |
+          mkdir -p dist/stage/mods
+          cp build/character_customizer.so dist/character_customizer.so
+          cp build/character_customizer.so dist/stage/mods/character_customizer.so
+          if [ -f README.md ]; then cp README.md dist/stage/README.md; fi
+          tar -C dist/stage -czf dist/SplatPC-Character-Customizer-linux-x64.tar.gz .
+
+      - name: Upload Linux artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: character_customizer-linux-x64
+          path: |
+            dist/character_customizer.so
+            dist/SplatPC-Character-Customizer-linux-x64.tar.gz
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    runs-on: ubuntu-24.04
+    needs: [build-windows, build-linux]
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'push' && (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main')) || github.event_name == 'workflow_dispatch'
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout repository with full tags
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Determine & push SemVer release tag
+        id: version
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_BUMP: ${{ inputs.bump }}
+        run: |
+          set -euo pipefail
+
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [[ -n "$INPUT_TAG" ]]; then
+            if [[ ! "$INPUT_TAG" =~ ^[A-Za-z0-9._-]+$ ]]; then
+              echo "Error: Invalid tag '$INPUT_TAG'." >&2
+              exit 1
+            fi
+            if ! git rev-parse "$INPUT_TAG" >/dev/null 2>&1; then
+              git config user.name "github-actions[bot]"
+              git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+              git tag -a "$INPUT_TAG" -m "Release $INPUT_TAG"
+              git push origin "$INPUT_TAG"
+            fi
+            echo "tag=${INPUT_TAG}" >> "$GITHUB_OUTPUT"
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          COMMIT_MSG="$(git log -1 --pretty=%B)"
+          COMMIT_SUBJ="$(git log -1 --pretty=%s)"
+
+          if [[ "$COMMIT_MSG" == *"[skip release]"* ]]; then
+            echo "Skipping release ([skip release] found in commit message)."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "tag=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if git tag --points-at HEAD | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+'; then
+            EXISTING_TAG="$(git tag --points-at HEAD | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+' | sort -V | tail -n 1)"
+            echo "HEAD already tagged as ${EXISTING_TAG}."
+            echo "tag=${EXISTING_TAG}" >> "$GITHUB_OUTPUT"
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          LATEST_TAG="$(git tag --list 'v*.*.*' --sort=-v:refname | head -n 1 || true)"
+          if [[ -z "$LATEST_TAG" ]]; then
+            LATEST_TAG="v1.0.0"
+          fi
+
+          CLEAN_VER="${LATEST_TAG#v}"
+          IFS='.' read -r MAJOR MINOR PATCH <<< "${CLEAN_VER%%-*}"
+          MAJOR="${MAJOR:-1}"
+          MINOR="${MINOR:-0}"
+          PATCH="${PATCH:-0}"
+
+          BUMP="${INPUT_BUMP:-patch}"
+          if [[ "$COMMIT_MSG" == *"[major]"* ]] || [[ "$COMMIT_MSG" == *"BREAKING CHANGE"* ]]; then
+            BUMP="major"
+          elif [[ "$COMMIT_MSG" == *"[minor]"* ]] || [[ "$COMMIT_SUBJ" =~ ^feat(\(.+\))?: ]]; then
+            BUMP="minor"
+          fi
+
+          case "$BUMP" in
+            major)
+              MAJOR=$((MAJOR + 1))
+              MINOR=0
+              PATCH=0
+              ;;
+            minor)
+              MINOR=$((MINOR + 1))
+              PATCH=0
+              ;;
+            *)
+              PATCH=$((PATCH + 1))
+              ;;
+          esac
+
+          NEXT_TAG="v${MAJOR}.${MINOR}.${PATCH}"
+          echo "Auto-bumping ${LATEST_TAG} -> ${NEXT_TAG} (bump=${BUMP})"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "$NEXT_TAG" -m "Release $NEXT_TAG"
+          git push origin "$NEXT_TAG"
+
+          echo "tag=${NEXT_TAG}" >> "$GITHUB_OUTPUT"
+          echo "skip=false" >> "$GITHUB_OUTPUT"
+
+      - name: Download build artifacts
+        if: steps.version.outputs.skip != 'true'
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate checksums
+        if: steps.version.outputs.skip != 'true'
+        run: |
+          cd release-assets
+          sha256sum \
+            character_customizer.dll \
+            character_customizer.so \
+            SplatPC-Character-Customizer-windows-x64.zip \
+            SplatPC-Character-Customizer-linux-x64.tar.gz \
+            > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        if: steps.version.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ steps.version.outputs.tag }}
+          IS_PRERELEASE: ${{ inputs.prerelease }}
+          TARGET_SHA: ${{ github.sha }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+
+          if [[ -z "$RELEASE_TAG" ]] || [[ ! "$RELEASE_TAG" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "Error: Invalid or empty release tag '$RELEASE_TAG'. Allowed characters: A-Za-z0-9._-" >&2
+            exit 1
+          fi
+
+          PRERELEASE_ARGS=()
+          if [[ "$IS_PRERELEASE" == "true" ]] || [[ "$RELEASE_TAG" == *-* ]]; then
+            PRERELEASE_ARGS+=(--prerelease)
+          fi
+
+          cat > release-notes.md <<'EOF'
+          ## SplatPC Character Customizer
+
+          | Platform | Download | Contents |
+          |---|---|---|
+          | Windows (x64) | `SplatPC-Character-Customizer-windows-x64.zip` | `mods/character_customizer.dll` |
+          | Linux (x64) | `SplatPC-Character-Customizer-linux-x64.tar.gz` | `mods/character_customizer.so` |
+          | Standalone binaries | `character_customizer.dll` / `character_customizer.so` | Direct mod plugin |
+          | Checksums | `SHA256SUMS.txt` | SHA-256 verification hashes |
+
+          ### Quick Install
+          1. Copy `character_customizer.dll` (Windows) or `character_customizer.so` (Linux) into your `Game/mods/` folder (or `$RBREW_MODS_DIR`).
+          2. Launch SplatPC, open **ESC -> Mods -> Character Customizer**, customize your Inkling/Octoling, and click **Apply**.
+          EOF
+
+          ASSETS=(
+            release-assets/character_customizer.dll
+            release-assets/character_customizer.so
+            release-assets/SplatPC-Character-Customizer-windows-x64.zip
+            release-assets/SplatPC-Character-Customizer-linux-x64.tar.gz
+            release-assets/SHA256SUMS.txt
+          )
+
+          if gh release view "$RELEASE_TAG" --repo "$REPO" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" --repo "$REPO" --clobber "${ASSETS[@]}"
+          else
+            gh release create "$RELEASE_TAG" \
+              --repo "$REPO" \
+              --target "$TARGET_SHA" \
+              --title "SplatPC Character Customizer ${RELEASE_TAG}" \
+              --notes "$(cat release-notes.md)" \
+              --generate-notes \
+              "${PRERELEASE_ARGS[@]}" \
+              "${ASSETS[@]}"
+          fi
