@@ -41,6 +41,8 @@ if(MINGW)
     target_link_options(character_customizer PRIVATE -static)
 elseif(MSVC)
     target_compile_options(character_customizer PRIVATE /utf-8 /W4)
+elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_link_options(character_customizer PRIVATE -static-libstdc++ -static-libgcc -Wl,--exclude-libs,ALL)
 endif()
 
 option(CUSTOMIZER_BUILD_TESTS "Build Character Customizer unit and integration tests" ON)
